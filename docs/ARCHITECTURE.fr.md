@@ -301,6 +301,7 @@ Permissions reconnues :
 | `ssh.exec` | autorise `conn.exec` |
 | `ssh.shell` | autorise `conn.shell` et `shell.write` |
 | `net.media` | autorise les images `http(s)` (désactivé par défaut) |
+| `net.wol` | autorise `tux.net.wakeOnLan` (UDP broadcast, paquet magique) |
 
 Sans permission, l’appel rejette la promesse avec `PermissionError`. L’application peut
 accorder une permission pour un script donné (mémorisée par hash du source) après

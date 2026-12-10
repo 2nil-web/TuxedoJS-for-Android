@@ -1,0 +1,33 @@
+[versions]
+agp = "9.5.3"
+kotlin = "2.2.20"
+composeBom = "2025.09.00"
+activityCompose = "1.11.0"
+lifecycle = "2.9.4"
+coreKtx = "1.17.0"
+appcompat = "1.7.1"
+coroutines = "1.10.2"
+sshlib = "2.2.52"
+androidsvg = "1.4"
+tuxjs = "0.1.0"
+
+[libraries]
+androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
+androidx-appcompat = { module = "androidx.appcompat:appcompat", version.ref = "appcompat" }
+androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activityCompose" }
+androidx-lifecycle-viewmodel-compose = { module = "androidx.lifecycle:lifecycle-viewmodel-compose", version.ref = "lifecycle" }
+androidx-lifecycle-runtime-compose = { module = "androidx.lifecycle:lifecycle-runtime-compose", version.ref = "lifecycle" }
+androidx-compose-bom = { module = "androidx.compose:compose-bom", version.ref = "composeBom" }
+android-compose-ui = { module = "androidx.compose.ui:ui" }
+android-compose-foundation = { module = "androidx.compose.foundation:foundation" }
+android-compose-material3 = { module = "androidx.compose.material3:material3" }
+android-compose-icons-core = { module = "androidx.compose.material:material-icons-core" }
+kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
+sshlib = { module = "org.connectbot:sshlib", version.ref = "sshlib" }
+androidsvg = { module = "com.caverock:androidsvg-aar", version.ref = "androidsvg" }
+tuxjs-native = { module = "org.tuxjs:native", version.ref = "tuxjs" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }

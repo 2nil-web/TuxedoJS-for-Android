@@ -74,6 +74,7 @@ Permissions reconnues :
 | `ssh.exec` | `conn.exec` |
 | `ssh.shell` | `conn.shell`, `shell.write`, `shell.resize` |
 | `net.media` | images `http(s)` dans les documents (désactivé par défaut) |
+| `net.wol` | `tux.net.wakeOnLan` (paquet magique UDP broadcast) |
 
 Une permission non déclarée provoque un `PermissionError` (promesse rejetée pour les
 fonctions asynchrones, exception pour les fonctions synchrones).
@@ -439,6 +440,25 @@ function stop(ctx) {
   ctx.setWidget("host", { text: "Arrêté" });
 }
 ```
+
+### 6.7 Wake-on-LAN — `tux.net`
+
+```ts
+tux.net.wakeOnLan(mac: string, options?: {
+  broadcast?: string;  // défaut "255.255.255.255" (alias de host)
+  host?: string;       // nom d'hôte / IP cible (alias de broadcast)
+  port?: number;       // défaut 9
+}): { ok: boolean; bytes: number; mac: string; target: string }
+```
+
+Envoie le paquet magique (6 × `0xFF` + MAC répétée 16 fois) en UDP.
+`host`/`broadcast` peut être un broadcast (`255.255.255.255`), un broadcast dirigé
+(`192.168.1.255`) ou un nom d'hôte résolu en IPv4 (ex. `mafreebox.freebox.fr`).
+Nécessite la permission `net.wol`. Les erreurs (MAC invalide, résolution, socket)
+sont levées comme `WolError` ; une permission absente lève `PermissionError`.
+
+Pour réveiller une machine sur un autre sous-réseau, utilisez un broadcast dirigé
+ou un proxy WoL (ex. redirection UDP sur une Freebox).
 
 ---
 
