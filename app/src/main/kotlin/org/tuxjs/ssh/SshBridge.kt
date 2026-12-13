@@ -2,12 +2,15 @@
 
 import com.trilead.ssh2.Connection
 import com.trilead.ssh2.InteractiveCallback
+import com.trilead.ssh2.ServerHostKeyVerifier
 import com.trilead.ssh2.Session
 import org.tuxjs.core.Json
 import org.tuxjs.data.ScriptStore
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
+import java.security.MessageDigest
+import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.concurrent.thread
@@ -15,7 +18,7 @@ import kotlin.concurrent.thread
 class SshBridge(private val store: ScriptStore) {
     class Conn(
         val id: String,
-        val profileId: String,
+        val info: Map<String, Any?>,
         val connection: Connection,
         @Volatile var closed: Boolean = false,
     )
@@ -29,90 +32,124 @@ class SshBridge(private val store: ScriptStore) {
     private val conns = ConcurrentHashMap<String, Conn>()
     private val shells = ConcurrentHashMap<String, ShellSession>()
 
-    private fun profilesFileCandidates(): List<File> {
-        val ctx = store.appContext()
-        return listOf(
-            File(ctx.filesDir, "profiles.json"),
-            // TuxedoSSH-compatible location inside app files (if user copies it)
-            File(ctx.filesDir, "tuxssh/profiles.json"),
-        )
+    private fun keysDir(): File = File(store.appContext().filesDir, "keys")
+    private fun knownHostsFile(): File = File(store.appContext().filesDir, "known_hosts.json")
+
+    fun keysJson(): String {
+        val dir = keysDir()
+        val keys = dir.listFiles()?.filter { it.isFile }?.sortedBy { it.name }?.map { it.name } ?: emptyList()
+        return Json.write(keys)
     }
 
-    private fun loadProfilesRaw(): List<Map<String, Any?>> {
-        for (f in profilesFileCandidates()) {
-            if (!f.isFile) continue
-            try {
-                val root = Json.parse(f.readText(Charsets.UTF_8))
-                val list = when (root) {
-                    is List<*> -> root
-                    is Map<*, *> -> (root["profiles"] as? List<*>) ?: emptyList<Any?>()
-                    else -> emptyList<Any?>()
-                }
-                return list.mapNotNull { it as? Map<*, *> }.map { m -> m.entries.associate { (k, v) -> k.toString() to v } }
-            } catch (_: Exception) { }
+    private fun readKey(name: String): String {
+        if (name.isBlank() || name.contains('/') || name.contains('\\') || name.contains("..")) {
+            throw IllegalArgumentException("Invalid key name")
         }
-        return emptyList()
+        val f = File(keysDir(), name)
+        if (!f.isFile) throw IllegalArgumentException("Key file missing")
+        return f.readText(Charsets.UTF_8)
     }
 
-    private fun publicProfile(m: Map<String, Any?>): Map<String, Any?> = linkedMapOf(
-        "id" to (m["id"] as? String ?: ""),
-        "name" to ((m["name"] as? String).orEmpty()),
-        "host" to ((m["host"] as? String).orEmpty()),
-        "port" to ((m["port"] as? Number)?.toInt() ?: 22),
-        "user" to ((m["user"] as? String).orEmpty()),
-        "auth" to ((m["auth"] as? String) ?: "password"),
-        "hasSecret" to (!((m["keyFile"] as? String).isNullOrBlank()) || !((m["password"] as? String).isNullOrBlank())),
-    )
-
-    fun profilesJson(): String = Json.write(loadProfilesRaw().map { publicProfile(it) })
-
-    fun profileJson(id: String): String {
-        val p = loadProfilesRaw().firstOrNull { (it["id"] as? String) == id }?.let { publicProfile(it) }
-        return Json.write(p)
+    private fun loadKnownHosts(): MutableMap<String, String> {
+        val f = knownHostsFile()
+        if (!f.isFile) return linkedMapOf()
+        return try {
+            val root = Json.parse(f.readText(Charsets.UTF_8)) as? Map<*, *> ?: return linkedMapOf()
+            root.entries.mapNotNull { (k, v) -> if (k is String && v is String) k to v else null }.toMap(linkedMapOf())
+        } catch (_: Exception) { linkedMapOf() }
     }
 
-    private fun resolveSecret(profile: Map<String, Any?>, options: Map<String, Any?>): Pair<CharArray?, String> {
-        // options may contain "password" or "passphrase" (used by script) - allowed but not persisted; never returned.
-        val optPass = (options["password"] as? String) ?: (options["passphrase"] as? String) ?: ""
-        val auth = (profile["auth"] as? String) ?: "password"
-        val keyName = profile["keyFile"] as? String
-        if (auth == "key" && !keyName.isNullOrBlank()) {
-            val keyText = try { store.readKey(keyName) } catch (_: Exception) {
-                // also try raw path in filesDir/keys
-                val f = File(store.appContext().filesDir, "keys/$keyName")
-                if (f.isFile) f.readText(Charsets.UTF_8) else ""
+    private fun saveKnownHost(hostPort: String, fingerprint: String) {
+        val m = loadKnownHosts()
+        m[hostPort] = fingerprint
+        val f = knownHostsFile()
+        f.parentFile?.mkdirs()
+        f.writeText(Json.write(m), Charsets.UTF_8)
+    }
+
+    private fun fingerprintSha256(key: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(key)
+        return "SHA256:" + Base64.getEncoder().encodeToString(digest)
+    }
+
+    private fun normalizeHostKeyPolicy(options: Map<String, Any?>): String {
+        var policy = ((options["knownHost"] as? String)
+            ?: (options["hostKeyPolicy"] as? String)
+            ?: "tofu").lowercase().trim()
+        val strict = options["strictHostKeyChecking"]
+        if (strict is Boolean) {
+            policy = if (strict) "strict" else "ignore"
+        } else if (strict is String) {
+            policy = when (strict.lowercase().trim()) {
+                "no", "off", "false" -> "ignore"
+                "accept-new", "tofu" -> "tofu"
+                "yes", "strict", "true" -> "strict"
+                else -> policy
             }
-            if (keyText.isBlank()) return null to optPass
-            return keyText.toCharArray() to optPass
         }
-        val password = optPass.ifBlank { (profile["password"] as? String) ?: "" }
-        return null to password
+        return when (policy) {
+            "no", "off", "false", "insecure", "none", "ignore" -> "ignore"
+            "yes", "true", "strict" -> "strict"
+            else -> "tofu"
+        }
     }
 
-    fun connect(profileId: String, optionsJson: String): String {
-        val profile = loadProfilesRaw().firstOrNull { (it["id"] as? String) == profileId }
-            ?: return Json.write(null)
-        val options = try { (Json.parse(optionsJson) as? Map<*, *>)?.entries?.associate { it.key.toString() to it.value } ?: emptyMap() } catch (_: Exception) { emptyMap() }
-        val host = (profile["host"] as? String).orEmpty()
-        val port = ((profile["port"] as? Number)?.toInt() ?: 22).coerceIn(1, 65535)
-        val user = (profile["user"] as? String).orEmpty()
-        if (host.isBlank() || user.isBlank()) return Json.write(null)
+    fun connect(optionsJson: String): String {
+        val options = try {
+            (Json.parse(optionsJson) as? Map<*, *>)?.entries?.associate { it.key.toString() to it.value } ?: emptyMap()
+        } catch (_: Exception) { emptyMap() }
 
+        val host = (options["host"] as? String)?.trim().orEmpty()
+        val port = ((options["port"] as? Number)?.toInt() ?: 22).coerceIn(1, 65535)
+        val user = (options["user"] as? String)?.trim().orEmpty()
+        val password = ((options["password"] as? String) ?: (options["passphrase"] as? String) ?: "")
+        val keyId = ((options["keyId"] as? String) ?: (options["key"] as? String) ?: "").trim()
+        val timeoutMs = (((options["timeoutMs"] as? Number) ?: (options["timeout"] as? Number) ?: (options["timeOutMs"] as? Number))?.toLong() ?: 15000L)
+            .coerceIn(1000L, 600000L)
+        val policy = normalizeHostKeyPolicy(options)
+
+        if (host.isBlank() || user.isBlank()) {
+            return Json.write(linkedMapOf("id" to "", "connected" to false, "error" to "host/user requis"))
+        }
+
+        val keyPem = if (keyId.isNotBlank()) {
+            try { readKey(keyId) } catch (e: Exception) {
+                return Json.write(linkedMapOf("id" to "", "connected" to false, "error" to ("Clé SSH illisible: " + (e.message ?: e.toString()))))
+            }
+        } else null
+
+        if (keyPem == null && password.isEmpty()) {
+            return Json.write(linkedMapOf("id" to "", "connected" to false, "error" to "No SSH credential provided (keyId/password)"))
+        }
+
+        val hostPort = "$host:$port"
         return try {
             val conn = Connection(host, port)
-            conn.connect(null, 15000, 20000)
-            val (keyPem, secret) = resolveSecret(profile, options)
+            val verifier = ServerHostKeyVerifier { hostname, p, serverHostKeyAlgorithm, serverHostKey ->
+                val fp = fingerprintSha256(serverHostKey)
+                val known = loadKnownHosts()[hostPort]
+                when (policy) {
+                    "ignore" -> true
+                    "strict" -> known != null && known == fp
+                    else -> { // tofu
+                        if (known == null) { saveKnownHost(hostPort, fp); true } else known == fp
+                    }
+                }
+            }
+            conn.connect(verifier, timeoutMs.toInt(), timeoutMs.toInt())
+
             val authed = if (keyPem != null) {
-                conn.authenticateWithPublicKey(user, keyPem, secret.ifEmpty { null })
+                val pass = password.ifEmpty { null }
+                conn.authenticateWithPublicKey(user, keyPem.toCharArray(), pass)
             } else {
                 var ok = false
                 if (conn.isAuthMethodAvailable(user, "password")) {
-                    ok = conn.authenticateWithPassword(user, secret)
+                    ok = conn.authenticateWithPassword(user, password)
                 }
                 if (!ok && conn.isAuthMethodAvailable(user, "keyboard-interactive")) {
                     ok = conn.authenticateWithKeyboardInteractive(user, object : InteractiveCallback {
                         override fun replyToChallenge(name: String?, instruction: String?, numPrompts: Int, prompt: Array<out String>?, echo: BooleanArray?): Array<String> {
-                            return Array(numPrompts) { secret }
+                            return Array(numPrompts) { password }
                         }
                     })
                 }
@@ -120,13 +157,21 @@ class SshBridge(private val store: ScriptStore) {
             }
             if (!authed) {
                 try { conn.close() } catch (_: Throwable) {}
-                return Json.write(linkedMapOf("id" to "", "profileId" to profileId, "connected" to false, "error" to "Authentication failed"))
+                return Json.write(linkedMapOf("id" to "", "connected" to false, "error" to "Authentication failed"))
             }
             val id = UUID.randomUUID().toString()
-            conns[id] = Conn(id, profileId, conn)
-            Json.write(linkedMapOf("id" to id, "profileId" to profileId, "connected" to true, "host" to host, "port" to port, "user" to user))
+            val info = linkedMapOf<String, Any?>(
+                "host" to host,
+                "port" to port,
+                "user" to user,
+                "auth" to if (keyPem != null) "key" else "password",
+                "hasSecret" to password.isNotEmpty(),
+                "keyId" to keyId,
+            )
+            conns[id] = Conn(id, info, conn)
+            Json.write(linkedMapOf("id" to id, "connected" to true, "host" to host, "port" to port, "user" to user, "auth" to info["auth"], "keyId" to keyId))
         } catch (e: Exception) {
-            Json.write(linkedMapOf("id" to "", "profileId" to profileId, "connected" to false, "error" to (e.message ?: "SSH connect failed")))
+            Json.write(linkedMapOf("id" to "", "connected" to false, "error" to (e.message ?: "SSH connect failed")))
         }
     }
 
@@ -142,7 +187,6 @@ class SshBridge(private val store: ScriptStore) {
             session.execCommand(command)
             val stdout = readStreamLimited(session.stdout, 256 * 1024, timeoutMs)
             val stderr = readStreamLimited(session.stderr, 256 * 1024, timeoutMs)
-            // wait for exit status with timeout
             val deadline = System.currentTimeMillis() + timeoutMs
             while (session.exitStatus == null && System.currentTimeMillis() < deadline) {
                 try { Thread.sleep(50) } catch (_: InterruptedException) { break }
@@ -172,11 +216,9 @@ class SshBridge(private val store: ScriptStore) {
             while (System.currentTimeMillis() < deadline) {
                 val avail = try { input.available() } catch (_: Exception) { 0 }
                 if (avail <= 0) {
-                    // try a small blocking read by sleeping then checking again; stream may block, so avoid hard block
                     try { Thread.sleep(30) } catch (_: InterruptedException) { break }
                     val avail2 = try { input.available() } catch (_: Exception) { 0 }
                     if (avail2 <= 0) {
-                        // if nothing has arrived for a bit and we already read something, break
                         if (out.size() > 0) break else continue
                     }
                 }
@@ -200,7 +242,6 @@ class SshBridge(private val store: ScriptStore) {
             session.startShell()
             val sid = UUID.randomUUID().toString()
             shells[sid] = ShellSession(sid, connId, session)
-            // Drain output in background to avoid blocking remote; (events not yet wired to JS)
             thread(name = "tuxjs-shell-$sid", isDaemon = true) {
                 val buf = ByteArray(4096)
                 try {
@@ -233,7 +274,6 @@ class SshBridge(private val store: ScriptStore) {
     fun shellResize(shellId: String, cols: Int, rows: Int) {
         val sh = shells[shellId] ?: return
         try { sh.session.resizePTY(cols, rows, 0, 0) } catch (_: Throwable) {
-            // some sshlib versions use different name; ignore
             try {
                 val m = sh.session.javaClass.getMethod("resizePTY", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
                 m.invoke(sh.session, cols, rows, 0, 0)

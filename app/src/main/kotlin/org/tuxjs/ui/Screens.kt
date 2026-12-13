@@ -1,4 +1,4 @@
-package org.tuxjs.ui
+﻿package org.tuxjs.ui
 
 import android.net.Uri
 import androidx.activity.compose.BackHandler
@@ -57,12 +57,12 @@ fun ScriptsScreen(
                     ListItem(
                         headlineContent = { Text(s.displayName(), fontWeight = FontWeight.SemiBold) },
                         supportingContent = {
-                            val sub = listOfNotNull(s.scriptPath.substringAfterLast('/').substringAfterLast('\\').ifBlank { null }, s.startupFunction.ifBlank { null }).joinToString(" · ")
+                            val sub = listOfNotNull(s.scriptPath.substringAfterLast('/').substringAfterLast('\\').ifBlank { null }, s.startupFunction.ifBlank { null }).joinToString(" Â· ")
                             if (sub.isNotBlank()) Text(sub, maxLines = 1)
                         },
                         trailingContent = {
                             Box {
-                                TextButton(onClick = { menuFor = s }) { Text("⋮") }
+                                TextButton(onClick = { menuFor = s }) { Text("â‹®") }
                                 DropdownMenu(expanded = menuFor?.id == s.id, onDismissRequest = { menuFor = null }) {
                                     DropdownMenuItem(text = { Text(stringResource(R.string.action_run)) }, onClick = { menuFor = null; onRun(s, false) })
                                     DropdownMenuItem(text = { Text(stringResource(R.string.action_debug)) }, onClick = { menuFor = null; onRun(s, true) })
@@ -115,10 +115,65 @@ fun ScriptEditScreen(
             try { scriptPath = store.importScript(uri) } catch (e: Exception) { err = e.message }
         }
     }
+    var pendingKey by remember { mutableStateOf<org.tuxjs.data.ScriptStore.KeyImportCheck?>(null) }
+    var pendingKeyName by remember { mutableStateOf("") }
+
     val pickKey = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
-            try { val (f, label) = store.importKey(uri); keyFile = f; keyLabel = label } catch (e: Exception) { err = e.message }
+            try {
+                val chk = store.checkKeyImport(uri)
+                when {
+                    chk.exists && chk.sameContent -> {
+                        pendingKey = chk
+                        pendingKeyName = chk.baseName
+                    }
+                    chk.exists && !chk.sameContent -> {
+                        pendingKey = chk
+                        pendingKeyName = chk.suggestedName
+                    }
+                    else -> {
+                        val (f, label) = store.commitKeyImport(chk, chk.baseName, reuseExisting = false)
+                        keyFile = f; keyLabel = label
+                    }
+                }
+            } catch (e: Exception) { err = e.message }
         }
+    }
+
+    if (pendingKey != null) {
+        val chk = pendingKey!!
+        AlertDialog(
+            onDismissRequest = { pendingKey = null },
+            title = { Text(stringResource(R.string.script_key)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (chk.sameContent) {
+                        Text("Une clé nommée \"\" existe déjà dans le keystore avec le même contenu.")
+                        Text("Réutiliser la clé déjà présente ? (Annuler pour revenir et importer une autre clé.)")
+                    } else {
+                        Text("Une clé nommée \"\" existe déjà dans le keystore mais son contenu est différent.")
+                        Text("Importer sous un nouveau nom :")
+                        OutlinedTextField(pendingKeyName, { pendingKeyName = it }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    try {
+                        val (f, label) = if (chk.sameContent) {
+                            store.commitKeyImport(chk, chk.baseName, reuseExisting = true)
+                        } else {
+                            store.commitKeyImport(chk, pendingKeyName, reuseExisting = false)
+                        }
+                        keyFile = f; keyLabel = label
+                        pendingKey = null
+                    } catch (e: Exception) { err = e.message; pendingKey = null }
+                }) { Text(if (chk.sameContent) "Réutiliser" else stringResource(R.string.action_save)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingKey = null }) { Text(stringResource(R.string.action_cancel)) }
+            }
+        )
     }
 
     Scaffold(topBar = {
@@ -193,3 +248,4 @@ fun SettingsScreen(
         }
     }
 }
+

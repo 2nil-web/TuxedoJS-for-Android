@@ -160,13 +160,14 @@ private fun RenderWidget(screen: Screen, w: Widget, store: UiStore, engine: JsEn
         is InputW -> {
             val key = Responses.valueKey(screen.id, w.id)
             var value by remember(screen.id, w.id, key) { mutableStateOf((store.values(screen.id)[w.id]?.toString() ?: w.default)) }
+            val fieldModifier = resolveInputWidth(w.width)
             OutlinedTextField(
                 value = value,
                 onValueChange = { value = it; engine.dispatchValue(screen.id, w.id, it, false) },
                 label = { Text(w.label.ifBlank { w.id }) },
                 placeholder = { if (w.placeholder.isNotBlank()) Text(w.placeholder) },
                 singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = fieldModifier,
                 visualTransformation = if (w.secret) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,
                 keyboardOptions = if (w.numeric) KeyboardOptions(keyboardType = KeyboardType.Number) else KeyboardOptions.Default,
             )
@@ -250,3 +251,41 @@ private fun RenderWidget(screen: Screen, w: Widget, store: UiStore, engine: JsEn
         }
     }
 }
+
+
+
+@Composable
+private fun resolveInputWidth(spec: String?): Modifier {
+    val s = spec?.trim()?.lowercase().orEmpty()
+    if (s.isEmpty()) return Modifier.fillMaxWidth()
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val textStyle = androidx.compose.material3.LocalTextStyle.current
+    val measurer = androidx.compose.ui.text.rememberTextMeasurer()
+    return when {
+        s.endsWith("%") -> {
+            val frac = s.dropLast(1).toDoubleOrNull()?.div(100.0)?.coerceIn(0.0, 1.0) ?: return Modifier.fillMaxWidth()
+            Modifier.fillMaxWidth(frac.toFloat())
+        }
+        s.endsWith("ch") -> {
+            val n = s.dropLast(2).toDoubleOrNull() ?: return Modifier.fillMaxWidth()
+            val px = measurer.measure("0", style = textStyle).size.width * n.toFloat()
+            val dp = with(density) { px.toDp() } + 24.dp
+            Modifier.width(dp)
+        }
+        s.endsWith("px") -> {
+            val n = s.dropLast(2).toDoubleOrNull() ?: return Modifier.fillMaxWidth()
+            val dp = with(density) { n.toFloat().toDp() }
+            Modifier.width(dp)
+        }
+        s.endsWith("dp") -> {
+            val n = s.dropLast(2).toDoubleOrNull() ?: return Modifier.fillMaxWidth()
+            Modifier.width(n.dp)
+        }
+        else -> {
+            val n = s.toDoubleOrNull() ?: return Modifier.fillMaxWidth()
+            val dp = with(density) { n.toFloat().toDp() } // nombre nu = px
+            Modifier.width(dp)
+        }
+    }
+}
+

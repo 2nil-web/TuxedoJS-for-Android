@@ -34,7 +34,7 @@ class UiStore(var json5: Boolean = false) {
         }
     }
 
-    fun screensSnapshot(): List<Screen> = order.mapNotNull { screens[it] }
+    fun screensSnapshot(): List<Screen> = order.mapNotNull { screens[it] }.map { renderScreen(it) }
     fun screenIds(): List<String> = order.toList()
     fun screen(id: String): Screen? = screens[id]
     fun values(screenId: String): Map<String, Any?> = screens[screenId]?.let { Responses.collectValues(it, values) } ?: emptyMap()
@@ -127,10 +127,13 @@ class UiStore(var json5: Boolean = false) {
             val copy = linkedMapOf<String, Any?>(); copy.putAll(d)
             if (patchWidgetDoc(copy, widgetId, patch)) { found = true; copy } else copy
         }.toMutableList()
-        if (!found) {
-            val doc = linkedMapOf<String, Any?>(); doc.putAll(patch); doc["id"] = widgetId
-            newDocs.add(doc)
+        if (found) {
+            // Widget found (possibly nested): replace docs directly to avoid
+            // mergeDocs treating a nested widget as a new top-level widget.
+            return apply(linkedMapOf("id" to screenId, "mode" to "replace", "widgets" to newDocs))
         }
+        val doc = linkedMapOf<String, Any?>(); doc.putAll(patch); doc["id"] = widgetId
+        newDocs.add(doc)
         return apply(linkedMapOf("id" to screenId, "mode" to "update", "widgets" to newDocs))
     }
 
@@ -216,6 +219,19 @@ class UiStore(var json5: Boolean = false) {
             val key = Responses.valueKey(screen.id, id)
             if (!values.containsKey(key)) values[key] = (vals[id]?.let { Fields.display(it) } ?: def)
         }
+    }
+
+    private fun renderScreen(screen: Screen): Screen {
+        fun filterWidget(w: Widget): Widget? {
+            if (!Layout.visible(w.meta, viewport.breakpoint)) return null
+            if (w is ContainerW) {
+                val children = w.children.mapNotNull { filterWidget(it) }.sortedBy { Layout.order(it.meta, viewport.breakpoint) }
+                return w.copy(children = children)
+            }
+            return w
+        }
+        val filtered = screen.widgets.mapNotNull { filterWidget(it) }.sortedBy { Layout.order(it.meta, viewport.breakpoint) }
+        return screen.copy(widgets = filtered)
     }
 
     private fun dispatch(screenId: String, type: String, widgetId: String, value: Any?) {

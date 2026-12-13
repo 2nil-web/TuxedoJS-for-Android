@@ -77,16 +77,75 @@ class ScriptStore(private val ctx: Context) {
         return dest.absolutePath
     }
 
-    fun importKey(uri: Uri): Pair<String, String> {
+    data class KeyImportCheck(
+        val baseName: String,
+        val suggestedName: String,
+        val exists: Boolean,
+        val sameContent: Boolean,
+        val bytes: ByteArray,
+    )
+
+    fun checkKeyImport(uri: Uri): KeyImportCheck {
         val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
             ?: throw IllegalArgumentException("Cannot open key file")
         if (bytes.size > 65_536) throw IllegalArgumentException("Key file too big")
         val text = String(bytes, Charsets.UTF_8)
         if (!text.contains("PRIVATE KEY")) throw IllegalArgumentException("Not a private key")
-        val internal = UUID.randomUUID().toString()
-        File(keysDir, internal).writeBytes(bytes)
-        val label = displayName(uri) ?: "key"
-        return internal to label
+        val raw = (displayName(uri) ?: "key").trim()
+        val base = sanitizeKeyName(raw).ifBlank { "key" }
+        val existing = File(keysDir, base)
+        val exists = existing.isFile
+        val same = exists && existing.readBytes().contentEquals(bytes)
+        val suggested = if (exists && !same) uniqueKeyName(base) else base
+        return KeyImportCheck(baseName = base, suggestedName = suggested, exists = exists, sameContent = same, bytes = bytes)
+    }
+
+    fun commitKeyImport(check: KeyImportCheck, chosenName: String, reuseExisting: Boolean): Pair<String, String> {
+        val name = sanitizeKeyName(chosenName).ifBlank { check.baseName }
+        val dest = File(keysDir, name)
+        if (reuseExisting && dest.isFile && dest.readBytes().contentEquals(check.bytes)) {
+            return name to name
+        }
+        if (dest.exists() && !dest.readBytes().contentEquals(check.bytes)) {
+            throw IllegalArgumentException("A different key with this name already exists")
+        }
+        if (!dest.exists()) dest.writeBytes(check.bytes)
+        return name to name
+    }
+
+    fun importKey(uri: Uri): Pair<String, String> {
+        val check = checkKeyImport(uri)
+        return when {
+            check.exists && check.sameContent -> commitKeyImport(check, check.baseName, reuseExisting = true)
+            check.exists && !check.sameContent -> commitKeyImport(check, check.suggestedName, reuseExisting = false)
+            else -> commitKeyImport(check, check.baseName, reuseExisting = false)
+        }
+    }
+
+    private fun sanitizeKeyName(name: String): String {
+        val base = name.substringAfterLast('/').substringAfterLast('\\').trim()
+        val out = buildString(base.length) {
+            for (c in base) {
+                when {
+                    c.isLetterOrDigit() || c == '.' || c == '_' || c == '-' -> append(c)
+                    c == ' ' -> append('_')
+                    else -> append('_')
+                }
+            }
+        }
+        return out.trim('.').take(80)
+    }
+
+    private fun uniqueKeyName(name: String): String {
+        val f = File(name)
+        val ext = f.extension
+        val stem = if (ext.isNotEmpty()) name.removeSuffix(".") else name
+        var i = 2
+        while (true) {
+            val cand = if (ext.isNotEmpty()) "_." else "_"
+            if (!File(keysDir, cand).exists()) return cand
+            i++
+        }
     }
 
     fun readKey(name: String): String {
@@ -102,12 +161,10 @@ class ScriptStore(private val ctx: Context) {
     }
 
     fun duplicateKey(name: String): String? {
-        if (name.contains('/') || name.contains('\\')) return null
+        // Keys are reusable: keep the same key (no copy).
+        if (name.contains('/') || name.contains('\\') || name.contains("..")) return null
         val src = File(keysDir, name)
-        if (!src.isFile) return null
-        val copy = UUID.randomUUID().toString()
-        src.copyTo(File(keysDir, copy))
-        return copy
+        return if (src.isFile) name else null
     }
 
     fun importIcon(uri: Uri): String {
@@ -187,3 +244,5 @@ class ScriptStore(private val ctx: Context) {
         return File(dir, UUID.randomUUID().toString() + ext)
     }
 }
+
+

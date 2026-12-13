@@ -31,7 +31,7 @@ tux.render({
   }
 });
 
-function wake(ctx) {
+function wake() {
   let sent = 0;
 
   function sendOne() {
@@ -39,12 +39,11 @@ function wake(ctx) {
       // `host` est résolu en IPv4 puis reçoit le paquet magique UDP.
       const result = tux.net.wakeOnLan(MAC, { host: FREEBOX_HOST, port: PORT });
       sent++;
-      ctx.state.sent = sent;
-      ctx.setWidget("state", {
+      tux.setWidget("wol-freebox", "state", {
         text: "Paquet envoyé ✅ (" + sent + "/" + COUNT + ")",
         style: "success"
       });
-      ctx.setWidget("detail", {
+      tux.setWidget("wol-freebox", "detail", {
         text: result.bytes + " octets → " + result.target + ":" + PORT + " (MAC " + result.mac + ")"
       });
       tux.log("info", "WOL " + MAC + " via " + result.target + ":" + PORT +
@@ -52,14 +51,14 @@ function wake(ctx) {
     } catch (err) {
       const name = String((err && err.name) || "Error");
       const message = String((err && err.message) || err);
-      ctx.setWidget("state", { text: "Échec ❌", style: "danger" });
-      ctx.setWidget("detail", { text: name + " — " + message });
+      tux.setWidget("wol-freebox", "state", { text: "Échec ❌", style: "danger" });
+      tux.setWidget("wol-freebox", "detail", { text: name + " — " + message });
       tux.log("error", name + " — " + message);
     }
   }
 
   sendOne();
   for (let i = 1; i < COUNT; i++) {
-    setTimeout(sendOne, i * 250);
+    tux.setTimeout(sendOne, i * 250);
   }
 }

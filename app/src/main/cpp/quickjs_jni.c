@@ -36,9 +36,10 @@ typedef struct {
     jmethodID m_onValues;
     jmethodID m_onEmit;
     jmethodID m_onExit;
-    jmethodID m_sshProfiles;
-    jmethodID m_sshProfile;
+    jmethodID m_sshKeys;
     jmethodID m_sshConnect;
+    jmethodID m_wolSend;
+    jmethodID m_netInterfaces;
     jmethodID m_connExec;
     jmethodID m_connShell;
     jmethodID m_connClose;
@@ -49,6 +50,10 @@ typedef struct {
     Timer *timers;
     int next_timer_id;
     int exit_requested;
+
+    /* Permissions effectives (en-tete tuxedo:permissions ou magasin). */
+    char **perms;
+    int perm_count;
 } Engine;
 
 static int64_t now_ms(void) {
@@ -144,6 +149,74 @@ static JSValue parse_json(JSContext *ctx, const char *json) {
     JSValue res = JS_Call(ctx, parse, JSON, 1, argv);
     JS_FreeValue(ctx, j); JS_FreeValue(ctx, parse); JS_FreeValue(ctx, JSON); JS_FreeValue(ctx, global);
     return res;
+}
+
+static JSValue js_named_error(JSContext *ctx, const char *name, const char *message) {
+    JSValue err = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, err, "name", JS_NewString(ctx, name ? name : "Error"));
+    JS_SetPropertyStr(ctx, err, "message", JS_NewString(ctx, message ? message : "error"));
+    return err;
+}
+
+static JSValue reject_named(JSContext *ctx, const char *name, const char *message) {
+    JSValue funcs[2];
+    JSValue promise = JS_NewPromiseCapability(ctx, funcs);
+    JSValue err = js_named_error(ctx, name, message);
+    JSValue r = JS_Call(ctx, funcs[1], JS_UNDEFINED, 1, &err);
+    JS_FreeValue(ctx, r);
+    JS_FreeValue(ctx, err);
+    JS_FreeValue(ctx, funcs[0]);
+    JS_FreeValue(ctx, funcs[1]);
+    return promise;
+}
+
+static int has_permission(Engine *e, const char *permission) {
+    if (!e || !permission) return 0;
+    if (strcmp(permission, "ui") == 0) return 1;
+    for (int i = 0; i < e->perm_count; i++) {
+        if (e->perms[i] && strcmp(e->perms[i], permission) == 0) return 1;
+    }
+    return 0;
+}
+
+static void free_permissions(Engine *e) {
+    if (!e) return;
+    for (int i = 0; i < e->perm_count; i++) free(e->perms[i]);
+    free(e->perms);
+    e->perms = NULL;
+    e->perm_count = 0;
+}
+
+/* Remplace la liste des permissions a partir d'un tableau JSON de chaines. */
+static void set_permissions_json(Engine *e, const char *json) {
+    if (!e || !e->ctx) return;
+    free_permissions(e);
+    if (!json) return;
+    JSValue v = parse_json(e->ctx, json);
+    if (JS_IsException(v)) { JS_FreeValue(e->ctx, JS_GetException(e->ctx)); return; }
+    if (JS_IsArray(e->ctx, v)) {
+        JSValue lenv = JS_GetPropertyStr(e->ctx, v, "length");
+        int32_t n = 0;
+        JS_ToInt32(e->ctx, &n, lenv);
+        JS_FreeValue(e->ctx, lenv);
+        for (int32_t i = 0; i < n; i++) {
+            JSValue item = JS_GetPropertyUint32(e->ctx, v, (uint32_t)i);
+            if (JS_IsString(item)) {
+                char *s = js_to_cstring(e->ctx, item);
+                if (s) {
+                    char **grown = (char**)realloc(e->perms, sizeof(char*) * (size_t)(e->perm_count + 1));
+                    if (grown) {
+                        e->perms = grown;
+                        e->perms[e->perm_count++] = s;
+                    } else {
+                        free(s);
+                    }
+                }
+            }
+            JS_FreeValue(e->ctx, item);
+        }
+    }
+    JS_FreeValue(e->ctx, v);
 }
 
 static Engine *get_engine(JSContext *ctx) { return (Engine*)JS_GetContextOpaque(ctx); }
@@ -283,21 +356,15 @@ static void pump_timers(Engine *e) {
 }
 
 /* SSH */
-static JSValue js_ssh_profiles(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+static JSValue js_ssh_keys(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;(void)argc;(void)argv; Engine *e=get_engine(ctx);
+    if(!has_permission(e,"ssh.connect")) return JS_NewArray(ctx);
     JNIEnv *env=get_env(e); if(!env) return JS_NewArray(ctx);
-    jstring jr=(jstring)(*env)->CallObjectMethod(env,e->engine_obj,e->m_sshProfiles);
+    jstring jr=(jstring)(*env)->CallObjectMethod(env,e->engine_obj,e->m_sshKeys);
     char *json=from_jstring(env,jr); if(jr)(*env)->DeleteLocalRef(env,jr);
     JSValue v=parse_json(ctx,json?json:"[]"); free(json);
     if(JS_IsException(v)){ JS_FreeValue(ctx,JS_GetException(ctx)); return JS_NewArray(ctx);} return v;
 }
-static JSValue js_ssh_profile(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val; Engine *e=get_engine(ctx); if(argc<1) return JS_NULL;
-    char *id=js_to_cstring(ctx,argv[0]); char *json=call_string_string(e,e->m_sshProfile,id?id:""); free(id);
-    JSValue v=parse_json(ctx,json?json:"null"); free(json);
-    if(JS_IsException(v)){ JS_FreeValue(ctx,JS_GetException(ctx)); return JS_NULL;} return v;
-}
-
 /* forward decl */
 static JSValue js_shell_write(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 static JSValue js_shell_resize(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
@@ -305,6 +372,7 @@ static JSValue js_shell_close(JSContext *ctx, JSValueConst this_val, int argc, J
 
 static JSValue js_conn_exec(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     Engine *e=get_engine(ctx);
+    if(!has_permission(e,"ssh.exec")) return reject_named(ctx,"PermissionError","permission 'ssh.exec' absente de l'en-tete tuxedo:permissions");
     JSValue idv = JS_GetPropertyStr(ctx, this_val, "_id"); char *connId = js_to_cstring(ctx, idv); JS_FreeValue(ctx, idv);
     char *cmd = argc>0 ? js_to_cstring(ctx, argv[0]) : dup_cstr("");
     char *opts = (argc>1 && JS_IsObject(argv[1])) ? to_json(ctx, argv[1]) : dup_cstr("{}");
@@ -324,6 +392,7 @@ static JSValue js_conn_close(JSContext *ctx, JSValueConst this_val, int argc, JS
 }
 static JSValue js_conn_shell(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     Engine *e=get_engine(ctx);
+    if(!has_permission(e,"ssh.shell")) return reject_named(ctx,"PermissionError","permission 'ssh.shell' absente de l'en-tete tuxedo:permissions");
     JSValue idv = JS_GetPropertyStr(ctx, this_val, "_id"); char *connId = js_to_cstring(ctx,idv); JS_FreeValue(ctx,idv);
     char *opts = (argc>0 && JS_IsObject(argv[0])) ? to_json(ctx, argv[0]) : dup_cstr("{}");
     char *json = call_string_2strings(e,e->m_connShell, connId?connId:"", opts?opts:"{}");
@@ -350,6 +419,7 @@ static JSValue js_conn_shell(JSContext *ctx, JSValueConst this_val, int argc, JS
 }
 static JSValue js_shell_write(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     Engine *e=get_engine(ctx); if(argc<1) return JS_UNDEFINED;
+    if(!has_permission(e,"ssh.shell")) return JS_ThrowTypeError(ctx, "PermissionError: ssh.shell");
     JSValue idv=JS_GetPropertyStr(ctx,this_val,"_id"); char *id=js_to_cstring(ctx,idv); JS_FreeValue(ctx,idv);
     char *text=js_to_cstring(ctx,argv[0]);
     JNIEnv *env=get_env(e); if(env){ jstring ja=jstr(env,id?id:""); jstring jb=jstr(env,text?text:""); (*env)->CallVoidMethod(env,e->engine_obj,e->m_shellWrite,ja,jb); if(ja)(*env)->DeleteLocalRef(env,ja); if(jb)(*env)->DeleteLocalRef(env,jb); }
@@ -357,6 +427,7 @@ static JSValue js_shell_write(JSContext *ctx, JSValueConst this_val, int argc, J
 }
 static JSValue js_shell_resize(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     Engine *e=get_engine(ctx);
+    if(!has_permission(e,"ssh.shell")) return JS_ThrowTypeError(ctx, "PermissionError: ssh.shell");
     JSValue idv=JS_GetPropertyStr(ctx,this_val,"_id"); char *id=js_to_cstring(ctx,idv); JS_FreeValue(ctx,idv);
     int cols=80, rows=24; if(argc>0) JS_ToInt32(ctx,&cols,argv[0]); if(argc>1) JS_ToInt32(ctx,&rows,argv[1]);
     char cs[16], rs[16]; snprintf(cs,sizeof(cs),"%d",cols); snprintf(rs,sizeof(rs),"%d",rows);
@@ -371,11 +442,11 @@ static JSValue js_shell_close(JSContext *ctx, JSValueConst this_val, int argc, J
 
 static JSValue js_ssh_connect(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val; Engine *e=get_engine(ctx);
-    if(argc<1) return JS_ThrowTypeError(ctx,"ssh.connect expects (profileId, options?)");
-    char *pid = js_to_cstring(ctx, argv[0]);
-    char *opts = (argc>1 && JS_IsObject(argv[1])) ? to_json(ctx, argv[1]) : dup_cstr("{}");
-    char *json = call_string_2strings(e,e->m_sshConnect,pid?pid:"",opts?opts:"{}");
-    free(pid); free(opts);
+    if(!has_permission(e,"ssh.connect")) return reject_named(ctx,"PermissionError","permission 'ssh.connect' absente de l'en-tete tuxedo:permissions");
+    if(argc<1 || !JS_IsObject(argv[0])) return JS_ThrowTypeError(ctx,"ssh.connect expects (options)");
+    char *opts = to_json(ctx, argv[0]);
+    char *json = call_string_string(e,e->m_sshConnect, opts?opts:"{}");
+    free(opts);
     JSValue info = parse_json(ctx, json?json:"null"); free(json);
     JSValue funcs[2]; JSValue promise=JS_NewPromiseCapability(ctx,funcs);
     if(JS_IsException(info) || JS_IsNull(info) || !JS_IsObject(info)) {
@@ -383,20 +454,73 @@ static JSValue js_ssh_connect(JSContext *ctx, JSValueConst this_val, int argc, J
         JSValue err = JS_NewString(ctx, "ssh.connect failed");
         JS_Call(ctx,funcs[1],JS_UNDEFINED,1,&err); JS_FreeValue(ctx,err); JS_FreeValue(ctx,info);
     } else {
-        JSValue obj = JS_NewObject(ctx);
-        JSValue idv = JS_GetPropertyStr(ctx, info, "id");
-        JS_SetPropertyStr(ctx, obj, "id", JS_DupValue(ctx,idv));
-        JS_SetPropertyStr(ctx, obj, "_id", idv);
-        JS_SetPropertyStr(ctx, obj, "profileId", JS_GetPropertyStr(ctx, info, "profileId"));
-        JS_SetPropertyStr(ctx, obj, "connected", JS_GetPropertyStr(ctx, info, "connected"));
-        JS_SetPropertyStr(ctx, obj, "exec", JS_NewCFunction(ctx, js_conn_exec, "exec", 2));
-        JS_SetPropertyStr(ctx, obj, "shell", JS_NewCFunction(ctx, js_conn_shell, "shell", 1));
-        JS_SetPropertyStr(ctx, obj, "close", JS_NewCFunction(ctx, js_conn_close, "close", 0));
-        JS_FreeValue(ctx, info);
-        JS_Call(ctx,funcs[0],JS_UNDEFINED,1,&obj); JS_FreeValue(ctx,obj);
+        JSValue errv = JS_GetPropertyStr(ctx, info, "error");
+        if (JS_IsString(errv)) {
+            const char *em = JS_ToCString(ctx, errv);
+            JSValue err = JS_NewString(ctx, em?em:"ssh.connect failed"); if(em) JS_FreeCString(ctx, em);
+            JS_Call(ctx,funcs[1],JS_UNDEFINED,1,&err); JS_FreeValue(ctx,err); JS_FreeValue(ctx,errv); JS_FreeValue(ctx,info);
+        } else {
+            JS_FreeValue(ctx, errv);
+            JSValue obj = JS_NewObject(ctx);
+            JSValue idv = JS_GetPropertyStr(ctx, info, "id");
+            JS_SetPropertyStr(ctx, obj, "id", JS_DupValue(ctx,idv));
+            JS_SetPropertyStr(ctx, obj, "_id", idv);
+            JS_SetPropertyStr(ctx, obj, "connected", JS_GetPropertyStr(ctx, info, "connected"));
+            JS_SetPropertyStr(ctx, obj, "host", JS_GetPropertyStr(ctx, info, "host"));
+            JS_SetPropertyStr(ctx, obj, "port", JS_GetPropertyStr(ctx, info, "port"));
+            JS_SetPropertyStr(ctx, obj, "user", JS_GetPropertyStr(ctx, info, "user"));
+            JS_SetPropertyStr(ctx, obj, "auth", JS_GetPropertyStr(ctx, info, "auth"));
+            JS_SetPropertyStr(ctx, obj, "keyId", JS_GetPropertyStr(ctx, info, "keyId"));
+            JS_SetPropertyStr(ctx, obj, "exec", JS_NewCFunction(ctx, js_conn_exec, "exec", 2));
+            JS_SetPropertyStr(ctx, obj, "shell", JS_NewCFunction(ctx, js_conn_shell, "shell", 1));
+            JS_SetPropertyStr(ctx, obj, "close", JS_NewCFunction(ctx, js_conn_close, "close", 0));
+            JS_FreeValue(ctx, info);
+            JS_Call(ctx,funcs[0],JS_UNDEFINED,1,&obj); JS_FreeValue(ctx,obj);
+        }
     }
     JS_FreeValue(ctx,funcs[0]); JS_FreeValue(ctx,funcs[1]);
     return promise;
+}
+
+static JSValue js_throw_named(JSContext *ctx, const char *name, const char *message) {
+    JSValue err = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, err, "name", JS_NewString(ctx, name ? name : "Error"));
+    JS_SetPropertyStr(ctx, err, "message", JS_NewString(ctx, message ? message : "error"));
+    return JS_Throw(ctx, err);
+}
+
+static JSValue js_net_wake_on_lan(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val; Engine *e = get_engine(ctx);
+    if (!has_permission(e, "net.wol")) return js_throw_named(ctx, "PermissionError", "permission 'net.wol' absente de l'en-tete tuxedo:permissions");
+    if (argc < 1 || !JS_IsString(argv[0])) return JS_ThrowTypeError(ctx, "wakeOnLan expects (mac, options?)");
+    char *mac = js_to_cstring(ctx, argv[0]);
+    char *opts = (argc > 1 && JS_IsObject(argv[1])) ? to_json(ctx, argv[1]) : dup_cstr("{}");
+    char *json = call_string_2strings(e, e->m_wolSend, mac ? mac : "", opts ? opts : "{}");
+    free(mac); free(opts);
+    JSValue v = parse_json(ctx, json ? json : "null"); free(json);
+    if (JS_IsException(v)) { JS_FreeValue(ctx, JS_GetException(ctx)); return JS_ThrowInternalError(ctx, "wakeOnLan failed"); }
+    JSValue errv = JS_GetPropertyStr(ctx, v, "error");
+    if (JS_IsString(errv)) {
+        const char *em = JS_ToCString(ctx, errv);
+        JSValue ret = js_throw_named(ctx, "WolError", em ? em : "Wake-on-LAN failed");
+        if (em) JS_FreeCString(ctx, em);
+        JS_FreeValue(ctx, errv); JS_FreeValue(ctx, v);
+        return ret;
+    }
+    JS_FreeValue(ctx, errv);
+    return v;
+}
+
+static JSValue js_net_interfaces(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    Engine *e = get_engine(ctx);
+    if (!e || !has_permission(e, "net.wol")) return JS_NewArray(ctx);
+    JNIEnv *env = get_env(e); if (!env) return JS_NewArray(ctx);
+    jstring jr = (jstring)(*env)->CallObjectMethod(env, e->engine_obj, e->m_netInterfaces);
+    char *json = from_jstring(env, jr); if (jr) (*env)->DeleteLocalRef(env, jr);
+    JSValue v = parse_json(ctx, json ? json : "[]"); free(json);
+    if (JS_IsException(v)) { JS_FreeValue(ctx, JS_GetException(ctx)); return JS_NewArray(ctx); }
+    return v;
 }
 
 /* ---- context setup ---- */
@@ -432,12 +556,12 @@ static void install_api(Engine *e) {
     JS_SetPropertyStr(ctx, ui, "values", JS_NewCFunction(ctx, js_values, "values", 1));
     JS_SetPropertyStr(ctx, tux, "ui", ui);
 
-    JS_SetPropertyStr(ctx, ssh, "profiles", JS_NewCFunction(ctx, js_ssh_profiles, "profiles", 0));
-    JS_SetPropertyStr(ctx, ssh, "profile", JS_NewCFunction(ctx, js_ssh_profile, "profile", 1));
+    JS_SetPropertyStr(ctx, ssh, "keys", JS_NewCFunction(ctx, js_ssh_keys, "keys", 0));
     JS_SetPropertyStr(ctx, ssh, "connect", JS_NewCFunction(ctx, js_ssh_connect, "connect", 2));
     JS_SetPropertyStr(ctx, tux, "ssh", ssh);
 
-    /* net.wol not supported on Android for now - expose empty namespace */
+    JS_SetPropertyStr(ctx, net, "wakeOnLan", JS_NewCFunction(ctx, js_net_wake_on_lan, "wakeOnLan", 2));
+    JS_SetPropertyStr(ctx, net, "interfaces", JS_NewCFunction(ctx, js_net_interfaces, "interfaces", 0));
     JS_SetPropertyStr(ctx, tux, "net", net);
 
     JS_SetPropertyStr(ctx, global, "tux", tux);
@@ -492,9 +616,10 @@ JNIEXPORT jlong JNICALL Java_org_tuxjs_engine_JsEngine_nativeCreate(JNIEnv *env,
     e->m_onValues = must_method(env, cls, "onValues", "(Ljava/lang/String;)Ljava/lang/String;");
     e->m_onEmit = must_method(env, cls, "onEmit", "(Ljava/lang/String;Ljava/lang/String;)V");
     e->m_onExit = must_method(env, cls, "onExit", "(Ljava/lang/String;)V");
-    e->m_sshProfiles = must_method(env, cls, "sshProfilesJson", "()Ljava/lang/String;");
-    e->m_sshProfile = must_method(env, cls, "sshProfileJson", "(Ljava/lang/String;)Ljava/lang/String;");
-    e->m_sshConnect = must_method(env, cls, "sshConnect", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
+    e->m_sshKeys = must_method(env, cls, "sshKeysJson", "()Ljava/lang/String;");
+    e->m_sshConnect = must_method(env, cls, "sshConnect", "(Ljava/lang/String;)Ljava/lang/String;");
+    e->m_wolSend = must_method(env, cls, "wolSend", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
+    e->m_netInterfaces = must_method(env, cls, "netInterfacesJson", "()Ljava/lang/String;");
     e->m_connExec = must_method(env, cls, "sshExec", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
     e->m_connShell = must_method(env, cls, "sshShellOpen", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
     e->m_connClose = must_method(env, cls, "sshClose", "(Ljava/lang/String;)V");
@@ -521,6 +646,7 @@ JNIEXPORT void JNICALL Java_org_tuxjs_engine_JsEngine_nativeDestroy(JNIEnv *env,
     /* free timers */
     Timer *t = e->timers; while (t) { Timer *n=t->next; /* JS values freed by context */ free(t->argv); free(t); t=n; }
     e->timers = NULL;
+    free_permissions(e);
     if (e->ctx) { JS_FreeContext(e->ctx); e->ctx=NULL; }
     if (e->rt) { JS_FreeRuntime(e->rt); e->rt=NULL; }
     if (e->engine_obj) (*env)->DeleteGlobalRef(env, e->engine_obj);
@@ -567,6 +693,13 @@ JNIEXPORT void JNICALL Java_org_tuxjs_engine_JsEngine_nativeSetPlatform(JNIEnv *
     const char *l = (*env)->GetStringUTFChars(env, lang, NULL);
     set_platform(e, w, h, l?l:"en", json5 ? 1 : 0);
     if (l) (*env)->ReleaseStringUTFChars(env, lang, l);
+}
+
+JNIEXPORT void JNICALL Java_org_tuxjs_engine_JsEngine_nativeSetPermissions(JNIEnv *env, jobject thiz, jlong ptr, jstring permissionsJson) {
+    (void)thiz; Engine *e = (Engine*)(intptr_t)ptr; if (!e || !e->ctx) return;
+    char *json = from_jstring(env, permissionsJson);
+    set_permissions_json(e, json ? json : "[]");
+    free(json);
 }
 
 JNIEXPORT void JNICALL Java_org_tuxjs_engine_JsEngine_nativeDispatch(JNIEnv *env, jobject thiz, jlong ptr, jstring screenId, jstring handlerJson, jstring eventJson, jstring valuesJson) {
@@ -660,4 +793,9 @@ JNIEXPORT void JNICALL Java_org_tuxjs_engine_JsEngine_nativeDispatch(JNIEnv *env
 JNIEXPORT jboolean JNICALL Java_org_tuxjs_engine_JsEngine_nativeIsExitRequested(JNIEnv *env, jobject thiz, jlong ptr) {
     (void)env; (void)thiz; Engine *e = (Engine*)(intptr_t)ptr; if (!e) return JNI_FALSE; return e->exit_requested ? JNI_TRUE : JNI_FALSE;
 }
+
+
+
+
+
 

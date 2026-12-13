@@ -2,18 +2,17 @@
 
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
 }
 
 android {
     namespace = "org.tuxjs"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "org.tuxjs"
         minSdk = 24          // Android 7.0
-        targetSdk = 36       // Android 16
+        targetSdk = 37       // Android 17
         versionCode = 1
         versionName = "0.1.0"
     }

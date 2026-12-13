@@ -4,6 +4,8 @@ import android.os.Handler
 import android.os.HandlerThread
 import org.tuxjs.core.*
 import org.tuxjs.data.ScriptRecord
+import org.tuxjs.net.NetworkBridge
+import org.tuxjs.net.WolBridge
 import org.tuxjs.ssh.SshBridge
 import java.io.File
 import java.util.concurrent.CountDownLatch
@@ -19,6 +21,31 @@ class JsEngine(
 ) : UiStore.Runner {
     companion object {
         init { System.loadLibrary("tuxjs") }
+
+        /**
+         * Permissions effectives : celles du magasin (interface) si definies,
+         * sinon l'en-tete `// tuxedo:permissions [...]` du script.
+         */
+        private fun effectivePermissions(source: String, stored: List<String>): List<String> {
+            if (stored.isNotEmpty()) return stored
+            var scanned = 0
+            for (line in source.lineSequence()) {
+                if (scanned++ >= 8) break
+                val marker = line.indexOf("tuxedo:permissions")
+                if (marker < 0) continue
+                val left = line.indexOf('[', marker)
+                val right = line.lastIndexOf(']')
+                if (left < 0 || right <= left) break
+                return try {
+                    @Suppress("UNCHECKED_CAST")
+                    (Json.parse(line.substring(left, right + 1)) as? List<*>)
+                        ?.mapNotNull { it as? String } ?: emptyList()
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            }
+            return emptyList()
+        }
     }
 
     private val thread = HandlerThread("TuxedoJS-${record.id}").apply { start() }
@@ -99,9 +126,9 @@ class JsEngine(
     }
 
     // ---- UiStore.Runner (called on engine thread) ----
-    override fun run(handlerDef: Handler, screenId: String, event: Map<String, Any?>, values: Map<String, Any?>, state: MutableMap<String, Any?>): UiStore.RunResult {
+    override fun run(handler: org.tuxjs.core.Handler, screenId: String, event: Map<String, Any?>, values: Map<String, Any?>, state: MutableMap<String, Any?>): UiStore.RunResult {
         if (native == 0L) return UiStore.RunResult()
-        val handlerJson = Json.write(linkedMapOf("match" to handlerDef.match, "lang" to handlerDef.lang, "code" to handlerDef.code, "call" to handlerDef.call))
+        val handlerJson = Json.write(linkedMapOf("match" to handler.match, "lang" to handler.lang, "code" to handler.code, "call" to handler.call))
         val eventJson = Json.write(event)
         val valuesJson = Json.write(values)
         nativeDispatch(native, screenId, handlerJson, eventJson, valuesJson)
@@ -162,15 +189,17 @@ class JsEngine(
     fun onExit(reason: String) { onConsole("info", "exit${if (reason.isBlank()) "" else ": $reason"}") }
 
     // ---- SSH bridge called synchronously from JNI on engine thread ----
-    @Suppress("unused") fun sshProfilesJson(): String = ssh.profilesJson()
-    @Suppress("unused") fun sshProfileJson(id: String): String = ssh.profileJson(id)
-    @Suppress("unused") fun sshConnect(profileId: String, optionsJson: String): String = ssh.connect(profileId, optionsJson)
+    @Suppress("unused") fun sshKeysJson(): String = ssh.keysJson()
+    @Suppress("unused") fun sshConnect(optionsJson: String): String = ssh.connect(optionsJson)
     @Suppress("unused") fun sshExec(connId: String, command: String, optionsJson: String): String = ssh.exec(connId, command, optionsJson)
     @Suppress("unused") fun sshShellOpen(connId: String, optionsJson: String): String = ssh.openShell(connId, optionsJson)
     @Suppress("unused") fun sshClose(connId: String) = ssh.close(connId)
     @Suppress("unused") fun sshShellWrite(shellId: String, text: String) = ssh.shellWrite(shellId, text)
     @Suppress("unused") fun sshShellResize(shellId: String, cols: String, rows: String) = ssh.shellResize(shellId, cols.toIntOrNull() ?: 80, rows.toIntOrNull() ?: 24)
     @Suppress("unused") fun sshShellClose(shellId: String) = ssh.shellClose(shellId)
+
+    // ---- Wake-on-LAN bridge called synchronously from JNI on engine thread ----
+    @Suppress("unused") fun wolSend(mac: String, optionsJson: String): String = WolBridge.send(mac, optionsJson)
 
     private external fun nativeCreate(): Long
     private external fun nativeDestroy(ptr: Long)
@@ -180,3 +209,4 @@ class JsEngine(
     private external fun nativeDispatch(ptr: Long, screenId: String, handlerJson: String, eventJson: String, valuesJson: String)
     private external fun nativeIsExitRequested(ptr: Long): Boolean
 }
+

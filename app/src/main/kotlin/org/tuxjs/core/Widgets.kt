@@ -48,9 +48,9 @@ data class DividerW(override val meta: WidgetMeta = WidgetMeta()) : Widget()
 data class TableW(val columns: List<String>, val rows: List<List<String>>, val dense: Boolean = false, override val meta: WidgetMeta = WidgetMeta()) : Widget()
 data class KvW(val items: List<Pair<String, String>>, override val meta: WidgetMeta = WidgetMeta()) : Widget()
 data class ButtonW(val id: String, val label: String, val send: String?, val newline: Boolean, val style: String, val confirm: String?, val icon: IconRef? = null, override val meta: WidgetMeta = WidgetMeta()) : Widget()
-data class InputW(val id: String, val label: String, val placeholder: String, val default: String, val secret: Boolean, val numeric: Boolean, val kind: String = "text", override val meta: WidgetMeta = WidgetMeta()) : Widget()
+data class InputW(val id: String, val label: String, val placeholder: String, val default: String, val secret: Boolean, val numeric: Boolean, val kind: String = "text", val width: String? = null, override val meta: WidgetMeta = WidgetMeta()) : Widget()
 data class Option(val label: String, val value: String)
-data class SelectW(val id: String, val label: String, val options: List<Option>, val default: String, override val meta: WidgetMeta = WidgetMeta()) { fun effectiveDefault(): String = default.ifEmpty { options.firstOrNull()?.value ?: "" } }
+data class SelectW(val id: String, val label: String, val options: List<Option>, val default: String, override val meta: WidgetMeta = WidgetMeta()) : Widget() { fun effectiveDefault(): String = default.ifEmpty { options.firstOrNull()?.value ?: "" } }
 data class CheckboxW(val id: String, val label: String, val default: Boolean, override val meta: WidgetMeta = WidgetMeta()) : Widget()
 data class ProgressW(val label: String, val fraction: Float?, val text: String, override val meta: WidgetMeta = WidgetMeta()) : Widget()
 data class ImageW(val src: String, val alt: String, val width: Int?, override val meta: WidgetMeta = WidgetMeta()) : Widget()
@@ -102,7 +102,7 @@ object WidgetParser {
             "table" -> TableW((m["columns"] as? List<*>)?.map { Fields.display(it) ?: "" } ?: emptyList(), (m["rows"] as? List<*>)?.map { r -> (r as? List<*>)?.map { Fields.display(it) ?: "" } ?: listOf(Fields.display(r) ?: "") } ?: emptyList(), Fields.bool(m, "dense"), meta)
             "kv" -> KvW(parseKv(m["items"]), meta)
             "button" -> ButtonW(id = Fields.str(m, "id", Fields.str(m, "label")), label = Fields.str(m, "label").ifEmpty { Fields.str(m, "id") }, send = if (m.containsKey("send")) Fields.str(m, "send") else null, newline = Fields.bool(m, "newline", true), style = Fields.str(m, "style", "primary").lowercase(), confirm = when (val c = m["confirm"]) { null, false -> null; true -> ""; else -> Fields.display(c) }, icon = Icons.parse(m["icon"]), meta = meta)
-            "input" -> { val kind = resolveInputKind(m); InputW(Fields.str(m, "id"), Fields.str(m, "label"), Fields.str(m, "placeholder"), Fields.str(m, "default"), kind == "password", kind == "number", kind, meta) }
+            "input" -> { val kind = resolveInputKind(m); val width = when (val wv = m["width"]) { is String -> wv.takeIf { it.isNotBlank() }; is Number -> wv.toInt().takeIf { it > 0 }?.toString(); else -> null }; InputW(Fields.str(m, "id"), Fields.str(m, "label"), Fields.str(m, "placeholder"), Fields.str(m, "default"), kind == "password", kind == "number", kind, width, meta) }
             "select" -> SelectW(Fields.str(m, "id"), Fields.str(m, "label"), (m["options"] as? List<*>)?.mapNotNull { parseOption(it) } ?: emptyList(), Fields.str(m, "default"), meta)
             "checkbox" -> CheckboxW(Fields.str(m, "id"), Fields.str(m, "label"), Fields.bool(m, "default"), meta)
             "progress" -> { val f = Fields.num(m, "value") ?: Fields.num(m, "percent")?.div(100.0); ProgressW(Fields.str(m, "label"), f?.coerceIn(0.0, 1.0)?.toFloat(), Fields.str(m, "text"), meta) }
@@ -137,3 +137,6 @@ object Responses {
         return out
     }
 }
+
+
+
