@@ -1,4 +1,4 @@
-﻿package org.tuxjs.ui
+package org.tuxjs.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
@@ -15,6 +15,18 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.heightIn
+import android.graphics.BitmapFactory
+import android.util.Base64
+import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import com.caverock.androidsvg.SVG
+import android.graphics.drawable.PictureDrawable
+import androidx.compose.ui.graphics.painter.BitmapPainter
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.viewinterop.AndroidView
+import android.widget.ImageView
 import org.tuxjs.core.*
 import org.tuxjs.engine.JsEngine
 import org.tuxjs.data.ScriptRecord
@@ -34,39 +46,62 @@ fun RunScreen(
     var jsCommand by remember { mutableStateOf("") }
     var started by remember { mutableStateOf(false) }
     var loadError by remember { mutableStateOf<String?>(null) }
-
-    val engine = remember {
-        JsEngine(
-            record = record,
-            store = store,
-            ui = uiStore,
-            onUiChanged = { version = uiStore.version },
-            onConsole = { level, msg -> console.add("[$level] $msg"); if (console.size > 500) console.removeAt(0) },
-            onExited = { /* keep screen */ },
-        )
+    var engineEpoch by remember { mutableIntStateOf(0) }
+    var engine by remember { mutableStateOf<JsEngine?>(null) }
+    val mainHandler = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
+    fun postMain(block: () -> Unit) {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) block() else mainHandler.post(block)
     }
 
-    DisposableEffect(record.id) {
-        onDispose { engine.close() }
+    fun createEngine(): JsEngine = JsEngine(
+        record = record,
+        store = store,
+        ui = uiStore,
+        onUiChanged = { postMain { version = uiStore.version } },
+        onConsole = { level, msg -> postMain { console.add("[$level] $msg"); if (console.size > 500) console.removeAt(0) } },
+        onExited = { postMain { console.add("[info] Script exited") } },
+    )
+
+    fun startEngine(target: JsEngine, w: Int, h: Int) {
+        try {
+            loadError = null
+            val source = store.readScript(record.scriptPath)
+            uiStore.json5 = store.loadSettings().json5
+            target.start(
+                source,
+                record.scriptPath.substringAfterLast('/').substringAfterLast('\\'),
+                w,
+                h,
+                "fr",
+                store.loadSettings().json5,
+            )
+            started = true
+        } catch (e: Exception) {
+            loadError = e.message ?: e.toString()
+            console.add("[error] ${loadError}")
+        }
+    }
+
+    DisposableEffect(record.id, engineEpoch) {
+        val e = createEngine()
+        engine = e
+        onDispose {
+            try { e.close() } catch (_: Throwable) {}
+        }
     }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val w = maxWidth.value.toInt()
         val h = maxHeight.value.toInt()
-        LaunchedEffect(record.id, w, h) {
+        LaunchedEffect(record.id, engineEpoch, engine, w, h) {
             uiStore.json5 = store.loadSettings().json5
             uiStore.setViewport(w, h)
+            val e = engine ?: return@LaunchedEffect
             if (!started) {
-                started = true
-                try {
-                    val source = store.readScript(record.scriptPath)
-                    engine.start(source, record.scriptPath.substringAfterLast('/').substringAfterLast('\\'), w, h, "fr", store.loadSettings().json5)
-                } catch (e: Exception) {
-                    loadError = e.message ?: e.toString()
-                }
-            } else {
-                engine.setViewport(w, h, "fr", store.loadSettings().json5)
+                startEngine(e, w, h)
             }
+            e.setViewport(w, h, "fr", store.loadSettings().json5)
+            version = uiStore.version
         }
 
         BackHandler { onClose() }
@@ -80,11 +115,13 @@ fun RunScreen(
                         TextButton(onClick = { showDebug = !showDebug }) { Text(if (showDebug) "Normal" else "Debug") }
                         TextButton(onClick = {
                             console.clear()
-                            uiStore.clearAll(); version = uiStore.version
-                            try {
-                                val source = store.readScript(record.scriptPath)
-                                engine.close()
-                            } catch (_: Exception) {}
+                            loadError = null
+                            uiStore.clearAll()
+                            version = uiStore.version
+                            started = false
+                            try { engine?.close() } catch (_: Throwable) {}
+                            engine = null
+                            engineEpoch++
                         }) { Text("Relancer") }
                     }
                 )
@@ -126,7 +163,7 @@ fun RunScreen(
                     Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         OutlinedTextField(jsCommand, { jsCommand = it }, modifier = Modifier.weight(1f), label = { Text("Commande JS") }, singleLine = true)
                         Spacer(Modifier.width(8.dp))
-                        Button(onClick = { val cmd = jsCommand; jsCommand = ""; console.add("> $cmd"); engine.evalJs(cmd) }) { Text("Exécuter") }
+                        Button(onClick = { val cmd = jsCommand; jsCommand = ""; console.add("> $cmd"); engine?.evalJs(cmd) ?: Unit }) { Text("Exécuter") }
                     }
                 }
             }
@@ -135,7 +172,7 @@ fun RunScreen(
 }
 
 @Composable
-private fun RenderWidget(screen: Screen, w: Widget, store: UiStore, engine: JsEngine) {
+private fun RenderWidget(screen: Screen, w: Widget, store: UiStore, engine: JsEngine?) {
     when (w) {
         is TextW -> {
             val style = when (w.style) {
@@ -149,7 +186,7 @@ private fun RenderWidget(screen: Screen, w: Widget, store: UiStore, engine: JsEn
         }
         is DividerW -> HorizontalDivider()
         is ButtonW -> {
-            val onClick = { engine.dispatchClick(screen.id, w.id) }
+            val onClick: () -> Unit = { engine?.dispatchClick(screen.id, w.id) ?: Unit }
             when (w.style) {
                 "outline", "secondary" -> OutlinedButton(onClick = onClick, modifier = Modifier.fillMaxWidth()) { Text(w.label) }
                 "text", "link" -> TextButton(onClick = onClick) { Text(w.label) }
@@ -163,7 +200,7 @@ private fun RenderWidget(screen: Screen, w: Widget, store: UiStore, engine: JsEn
             val fieldModifier = resolveInputWidth(w.width)
             OutlinedTextField(
                 value = value,
-                onValueChange = { value = it; engine.dispatchValue(screen.id, w.id, it, false) },
+                onValueChange = { value = it; engine?.dispatchValue(screen.id, w.id, it, false) ?: Unit },
                 label = { Text(w.label.ifBlank { w.id }) },
                 placeholder = { if (w.placeholder.isNotBlank()) Text(w.placeholder) },
                 singleLine = true,
@@ -176,7 +213,7 @@ private fun RenderWidget(screen: Screen, w: Widget, store: UiStore, engine: JsEn
             val checked = (store.values(screen.id)[w.id] as? Boolean) ?: w.default
             var state by remember(screen.id, w.id, checked) { mutableStateOf(checked) }
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Checkbox(checked = state, onCheckedChange = { state = it; engine.dispatchValue(screen.id, w.id, it.toString(), true) })
+                Checkbox(checked = state, onCheckedChange = { state = it; engine?.dispatchValue(screen.id, w.id, it.toString(), true) })
                 Text(w.label)
             }
         }
@@ -195,7 +232,7 @@ private fun RenderWidget(screen: Screen, w: Widget, store: UiStore, engine: JsEn
                             DropdownMenuItem(text = { Text(o.label) }, onClick = {
                                 expanded = false
                                 selected = o.value
-                                engine.dispatchValue(screen.id, w.id, o.value, true)
+                                engine?.dispatchValue(screen.id, w.id, o.value, true) ?: Unit
                             })
                         }
                     }
@@ -222,7 +259,7 @@ private fun RenderWidget(screen: Screen, w: Widget, store: UiStore, engine: JsEn
         }
         is KvW -> {
             Column(Modifier.fillMaxWidth()) {
-                for ((k,v) in w.items) {
+                for ((k, v) in w.items) {
                     Row(Modifier.fillMaxWidth()) {
                         Text(k, modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
                         Text(v, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
@@ -244,15 +281,13 @@ private fun RenderWidget(screen: Screen, w: Widget, store: UiStore, engine: JsEn
             }
         }
         is ImageW -> {
-            Text("[image ${w.alt.ifBlank { w.src.take(40) }}]", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            RenderImage(w)
         }
         is UnknownW -> {
             Text("[widget non supporté: ${w.type}]", color = MaterialTheme.colorScheme.error)
         }
     }
 }
-
-
 
 @Composable
 private fun resolveInputWidth(spec: String?): Modifier {
@@ -289,3 +324,58 @@ private fun resolveInputWidth(spec: String?): Modifier {
     }
 }
 
+
+@Composable
+private fun RenderImage(w: ImageW) {
+    val src = w.src.trim()
+    val alt = w.alt
+    val modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp, max = 320.dp)
+    val icon = Icons.parse(src)
+    if (icon == null) {
+        Text(alt.ifBlank { "[image]" }, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        return
+    }
+    when (icon.kind) {
+        IconKind.PNG, IconKind.JPEG, IconKind.OTHER -> {
+            val bytes = try { Base64.decode(icon.data, Base64.DEFAULT) } catch (_: Exception) { null }
+            val bmp = bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+            if (bmp != null) {
+                Image(bitmap = bmp.asImageBitmap(), contentDescription = alt, modifier = modifier, contentScale = ContentScale.Fit)
+            } else {
+                Text(alt.ifBlank { "[image non d?codable]" }, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        IconKind.SVG -> {
+            val svgText = if (icon.base64) {
+                try { String(Base64.decode(icon.data, Base64.DEFAULT), Charsets.UTF_8) } catch (_: Exception) { "" }
+            } else icon.data
+            if (svgText.isBlank()) {
+                Text(alt.ifBlank { "[svg vide]" }, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else {
+                AndroidView(
+                    modifier = modifier,
+                    factory = { ctx ->
+                        ImageView(ctx).apply {
+                            scaleType = ImageView.ScaleType.FIT_CENTER
+                            adjustViewBounds = true
+                        }
+                    },
+                    update = { view ->
+                        try {
+                            val svg = SVG.getFromString(svgText)
+                            // Ensure a renderable size when width/height are missing.
+                            val dm = view.resources.displayMetrics
+                            if (svg.documentWidth <= 0f) svg.setDocumentWidth((dm.widthPixels * 0.8f))
+                            if (svg.documentHeight <= 0f) svg.setDocumentHeight(240f)
+                            val pic = svg.renderToPicture()
+                            view.setImageDrawable(PictureDrawable(pic))
+                            view.contentDescription = alt
+                        } catch (_: Throwable) {
+                            view.setImageDrawable(null)
+                        }
+                    }
+                )
+            }
+        }
+    }
+}

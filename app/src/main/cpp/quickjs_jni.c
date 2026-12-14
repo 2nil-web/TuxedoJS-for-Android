@@ -643,13 +643,23 @@ JNIEXPORT jlong JNICALL Java_org_tuxjs_engine_JsEngine_nativeCreate(JNIEnv *env,
 JNIEXPORT void JNICALL Java_org_tuxjs_engine_JsEngine_nativeDestroy(JNIEnv *env, jobject thiz, jlong ptr) {
     (void)thiz;
     Engine *e = (Engine*)(intptr_t)ptr; if (!e) return;
-    /* free timers */
-    Timer *t = e->timers; while (t) { Timer *n=t->next; /* JS values freed by context */ free(t->argv); free(t); t=n; }
+    /* free timers while context is still valid */
+    Timer *t = e->timers;
+    while (t) {
+        Timer *n = t->next;
+        if (e->ctx) {
+            JS_FreeValue(e->ctx, t->func);
+            for (int i = 0; i < t->argc; i++) JS_FreeValue(e->ctx, t->argv[i]);
+        }
+        free(t->argv);
+        free(t);
+        t = n;
+    }
     e->timers = NULL;
     free_permissions(e);
-    if (e->ctx) { JS_FreeContext(e->ctx); e->ctx=NULL; }
-    if (e->rt) { JS_FreeRuntime(e->rt); e->rt=NULL; }
-    if (e->engine_obj) (*env)->DeleteGlobalRef(env, e->engine_obj);
+    if (e->ctx) { JS_FreeContext(e->ctx); e->ctx = NULL; }
+    if (e->rt) { JS_FreeRuntime(e->rt); e->rt = NULL; }
+    if (e->engine_obj) { (*env)->DeleteGlobalRef(env, e->engine_obj); e->engine_obj = NULL; }
     free(e);
 }
 

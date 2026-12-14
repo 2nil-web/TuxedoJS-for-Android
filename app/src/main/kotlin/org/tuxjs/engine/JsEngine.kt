@@ -60,6 +60,7 @@ class JsEngine(
             if (native == 0L) { onConsole("error", "Failed to create QuickJS runtime"); return@post }
             ui.runner = this
             nativeSetPlatform(native, width, height, language, json5)
+            nativeSetPermissions(native, Json.write(effectivePermissions(source, record.permissions)))
             val err = nativeEval(native, source, filename)
             if (err != null) onConsole("error", err)
             pumpLoop()
@@ -89,22 +90,26 @@ class JsEngine(
 
     fun close() {
         if (!closed.compareAndSet(false, true)) return
-        val latch = CountDownLatch(1)
+        // Unblock any pending synchronous SSH/native bridge calls so the engine thread can unwind.
+        try { ssh.closeAll() } catch (_: Throwable) {}
         handler.post {
             try {
-                if (native != 0L) { nativeDestroy(native); native = 0L }
+                if (native != 0L) {
+                    nativeDestroy(native)
+                    native = 0L
+                }
+            } catch (_: Throwable) {
             } finally {
-                ssh.closeAll()
-                thread.quitSafely()
-                latch.countDown()
+                try { ssh.closeAll() } catch (_: Throwable) {}
+                try { thread.quitSafely() } catch (_: Throwable) {}
             }
         }
-        latch.await(1500, java.util.concurrent.TimeUnit.MILLISECONDS)
     }
 
     private fun post(block: () -> Unit) {
         if (closed.get()) return
         handler.post {
+            if (closed.get() || native == 0L) return@post
             try { block() } catch (t: Throwable) { onConsole("error", t.message ?: t.toString()) }
         }
     }
@@ -114,15 +119,15 @@ class JsEngine(
         try {
             nativePump(native)
             if (ui.consumeDirty()) onUiChanged()
-            if (nativeIsExitRequested(native)) {
+            if (!closed.get() && native != 0L && nativeIsExitRequested(native)) {
                 onConsole("info", "Script exited")
                 onExited()
                 return
             }
         } catch (t: Throwable) {
-            onConsole("error", t.message ?: t.toString())
+            if (!closed.get()) onConsole("error", t.message ?: t.toString())
         }
-        handler.postDelayed({ pumpLoop() }, 16)
+        if (!closed.get()) handler.postDelayed({ pumpLoop() }, 16)
     }
 
     // ---- UiStore.Runner (called on engine thread) ----
@@ -198,14 +203,16 @@ class JsEngine(
     @Suppress("unused") fun sshShellResize(shellId: String, cols: String, rows: String) = ssh.shellResize(shellId, cols.toIntOrNull() ?: 80, rows.toIntOrNull() ?: 24)
     @Suppress("unused") fun sshShellClose(shellId: String) = ssh.shellClose(shellId)
 
-    // ---- Wake-on-LAN bridge called synchronously from JNI on engine thread ----
+    // ---- Wake-on-LAN / interfaces bridge called synchronously from JNI on engine thread ----
     @Suppress("unused") fun wolSend(mac: String, optionsJson: String): String = WolBridge.send(mac, optionsJson)
+    @Suppress("unused") fun netInterfacesJson(): String = NetworkBridge.interfacesJson()
 
     private external fun nativeCreate(): Long
     private external fun nativeDestroy(ptr: Long)
     private external fun nativeEval(ptr: Long, source: String, filename: String): String?
     private external fun nativePump(ptr: Long)
     private external fun nativeSetPlatform(ptr: Long, w: Int, h: Int, lang: String, json5: Boolean)
+    private external fun nativeSetPermissions(ptr: Long, permissionsJson: String)
     private external fun nativeDispatch(ptr: Long, screenId: String, handlerJson: String, eventJson: String, valuesJson: String)
     private external fun nativeIsExitRequested(ptr: Long): Boolean
 }

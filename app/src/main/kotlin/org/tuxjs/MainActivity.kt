@@ -1,6 +1,8 @@
-﻿package org.tuxjs
+package org.tuxjs
 
+import android.content.Intent
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -18,12 +20,23 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        val startScript = intent?.getStringExtra(Shortcuts.EXTRA_SCRIPT)
         setContent {
             TuxedoJsTheme {
                 Surface(color = MaterialTheme.colorScheme.background) {
-                    Root()
+                    Root(startScriptId = startScript)
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        // Recreate to route to shortcut target simply/safely.
+        val id = intent.getStringExtra(Shortcuts.EXTRA_SCRIPT)
+        if (!id.isNullOrBlank()) {
+            recreate()
         }
     }
 }
@@ -36,12 +49,25 @@ private sealed class Route {
 }
 
 @Composable
-private fun Root() {
+private fun Root(startScriptId: String? = null) {
     val context = LocalContext.current
     val store = remember { ScriptStore(context) }
     var scripts by remember { mutableStateOf(store.loadScripts()) }
     var settings by remember { mutableStateOf(store.loadSettings()) }
     var route by remember { mutableStateOf<Route>(Route.List) }
+    var handledShortcut by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(startScriptId, scripts, handledShortcut) {
+        if (!handledShortcut && !startScriptId.isNullOrBlank()) {
+            handledShortcut = true
+            val rec = scripts.firstOrNull { it.id == startScriptId }
+            if (rec != null) {
+                route = Route.Run(rec.id, false)
+            } else {
+                Toast.makeText(context, "Script introuvable", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     fun persistScripts(next: List<ScriptRecord>) {
         scripts = next
@@ -57,6 +83,14 @@ private fun Root() {
             onEdit = { rec -> route = Route.Edit(rec.id) },
             onDuplicate = { rec -> persistScripts(scripts + store.duplicateScript(rec)) },
             onDelete = { rec -> persistScripts(scripts.filterNot { it.id == rec.id }) },
+            onShortcut = { rec ->
+                val ok = Shortcuts.pin(context, rec)
+                Toast.makeText(
+                    context,
+                    context.getString(if (ok) R.string.shortcut_requested else R.string.shortcut_failed),
+                    Toast.LENGTH_LONG,
+                ).show()
+            },
             onSettings = { route = Route.Settings },
         )
         is Route.Settings -> SettingsScreen(

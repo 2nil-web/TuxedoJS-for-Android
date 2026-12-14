@@ -1,9 +1,11 @@
-﻿package org.tuxjs.ui
+package org.tuxjs.ui
 
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -22,7 +24,7 @@ import org.tuxjs.R
 import org.tuxjs.core.*
 import org.tuxjs.data.*
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun ScriptsScreen(
     scripts: List<ScriptRecord>,
@@ -31,6 +33,7 @@ fun ScriptsScreen(
     onEdit: (ScriptRecord) -> Unit,
     onDuplicate: (ScriptRecord) -> Unit,
     onDelete: (ScriptRecord) -> Unit,
+    onShortcut: (ScriptRecord) -> Unit,
     onSettings: () -> Unit,
 ) {
     var menuFor by remember { mutableStateOf<ScriptRecord?>(null) }
@@ -57,22 +60,28 @@ fun ScriptsScreen(
                     ListItem(
                         headlineContent = { Text(s.displayName(), fontWeight = FontWeight.SemiBold) },
                         supportingContent = {
-                            val sub = listOfNotNull(s.scriptPath.substringAfterLast('/').substringAfterLast('\\').ifBlank { null }, s.startupFunction.ifBlank { null }).joinToString(" Â· ")
+                            val sub = listOfNotNull(s.scriptPath.substringAfterLast('/').substringAfterLast('\\').ifBlank { null }, s.startupFunction.ifBlank { null }).joinToString(" ? ")
                             if (sub.isNotBlank()) Text(sub, maxLines = 1)
                         },
                         trailingContent = {
                             Box {
-                                TextButton(onClick = { menuFor = s }) { Text("â‹®") }
-                                DropdownMenu(expanded = menuFor?.id == s.id, onDismissRequest = { menuFor = null }) {
-                                    DropdownMenuItem(text = { Text(stringResource(R.string.action_run)) }, onClick = { menuFor = null; onRun(s, false) })
-                                    DropdownMenuItem(text = { Text(stringResource(R.string.action_debug)) }, onClick = { menuFor = null; onRun(s, true) })
-                                    DropdownMenuItem(text = { Text(stringResource(R.string.action_edit)) }, onClick = { menuFor = null; onEdit(s) })
-                                    DropdownMenuItem(text = { Text(stringResource(R.string.action_duplicate)) }, onClick = { menuFor = null; onDuplicate(s) })
-                                    DropdownMenuItem(text = { Text(stringResource(R.string.action_delete), color = MaterialTheme.colorScheme.error) }, onClick = { menuFor = null; confirmDelete = s })
-                                }
+                                TextButton(onClick = { menuFor = s }) { Text("\u22EE") }
+                                ScriptMenu(
+                                    expanded = menuFor?.id == s.id,
+                                    onDismiss = { menuFor = null },
+                                    onRun = { menuFor = null; onRun(s, false) },
+                                    onDebug = { menuFor = null; onRun(s, true) },
+                                    onEdit = { menuFor = null; onEdit(s) },
+                                    onDuplicate = { menuFor = null; onDuplicate(s) },
+                                    onShortcut = { menuFor = null; onShortcut(s) },
+                                    onDelete = { menuFor = null; confirmDelete = s },
+                                )
                             }
                         },
-                        modifier = Modifier.clickable { onRun(s, false) }
+                        modifier = Modifier.combinedClickable(
+                            onClick = { onRun(s, false) },
+                            onLongClick = { menuFor = s },
+                        )
                     )
                     HorizontalDivider()
                 }
@@ -92,6 +101,27 @@ fun ScriptsScreen(
     }
 }
 
+@Composable
+private fun ScriptMenu(
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    onRun: () -> Unit,
+    onDebug: () -> Unit,
+    onEdit: () -> Unit,
+    onDuplicate: () -> Unit,
+    onShortcut: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
+        DropdownMenuItem(text = { Text(stringResource(R.string.action_run)) }, onClick = onRun)
+        DropdownMenuItem(text = { Text(stringResource(R.string.action_debug)) }, onClick = onDebug)
+        DropdownMenuItem(text = { Text(stringResource(R.string.action_edit)) }, onClick = onEdit)
+        DropdownMenuItem(text = { Text(stringResource(R.string.action_duplicate)) }, onClick = onDuplicate)
+        DropdownMenuItem(text = { Text(stringResource(R.string.action_create_shortcut)) }, onClick = onShortcut)
+        HorizontalDivider()
+        DropdownMenuItem(text = { Text(stringResource(R.string.action_delete), color = MaterialTheme.colorScheme.error) }, onClick = onDelete)
+    }
+}
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ScriptEditScreen(
@@ -148,10 +178,10 @@ fun ScriptEditScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (chk.sameContent) {
-                        Text("Une clé nommée \"\" existe déjà dans le keystore avec le même contenu.")
-                        Text("Réutiliser la clé déjà présente ? (Annuler pour revenir et importer une autre clé.)")
+                        Text("Une clÃƒÂ© nommÃƒÂ©e \"\" existe dÃƒÂ©jÃƒÂ  dans le keystore avec le mÃƒÂªme contenu.")
+                        Text("RÃƒÂ©utiliser la clÃƒÂ© dÃƒÂ©jÃƒÂ  prÃƒÂ©sente ? (Annuler pour revenir et importer une autre clÃƒÂ©.)")
                     } else {
-                        Text("Une clé nommée \"\" existe déjà dans le keystore mais son contenu est différent.")
+                        Text("Une clÃƒÂ© nommÃƒÂ©e \"\" existe dÃƒÂ©jÃƒÂ  dans le keystore mais son contenu est diffÃƒÂ©rent.")
                         Text("Importer sous un nouveau nom :")
                         OutlinedTextField(pendingKeyName, { pendingKeyName = it }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     }
@@ -168,7 +198,7 @@ fun ScriptEditScreen(
                         keyFile = f; keyLabel = label
                         pendingKey = null
                     } catch (e: Exception) { err = e.message; pendingKey = null }
-                }) { Text(if (chk.sameContent) "Réutiliser" else stringResource(R.string.action_save)) }
+                }) { Text(if (chk.sameContent) "RÃƒÂ©utiliser" else stringResource(R.string.action_save)) }
             },
             dismissButton = {
                 TextButton(onClick = { pendingKey = null }) { Text(stringResource(R.string.action_cancel)) }
