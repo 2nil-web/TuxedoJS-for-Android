@@ -17,6 +17,8 @@ class JsEngine(
     private val ui: UiStore,
     private val onUiChanged: () -> Unit,
     private val onConsole: (String, String) -> Unit,
+    private val onClearConsole: () -> Unit,
+    private val onEvalError: (String) -> Unit,
     private val onExited: () -> Unit,
 ) : UiStore.Runner {
     companion object {
@@ -62,7 +64,10 @@ class JsEngine(
             nativeSetPlatform(native, width, height, language, json5)
             nativeSetPermissions(native, Json.write(effectivePermissions(source, record.permissions)))
             val err = nativeEval(native, source, filename)
-            if (err != null) onConsole("error", err)
+            if (err != null) {
+                onConsole("error", err)
+                onEvalError(err)
+            }
             pumpLoop()
         }
     }
@@ -176,7 +181,11 @@ class JsEngine(
     fun onRenderScreen(screenId: String) { ui.render(screenId); onUiChanged() }
 
     @Suppress("unused")
-    fun onClear(screenId: String) { if (screenId.isBlank()) ui.clearAll() else ui.clear(screenId); onUiChanged() }
+    fun onClear(screenId: String) { if (screenId.isBlank()) onClearConsole() else ui.clear(screenId); onUiChanged() }
+
+    /** console.clear(), tux.clearLog() et tux.clear() sans argument. */
+    @Suppress("unused")
+    fun onClearLog() { onClearConsole() }
 
     @Suppress("unused")
     fun onScreens(): String = Json.write(ui.screenIds())

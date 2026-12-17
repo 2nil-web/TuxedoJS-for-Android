@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">TuxedoJS</string>
     <string name="action_cancel">Annuler</string>
@@ -28,6 +28,12 @@
     <string name="script_key_none">Aucune clé</string>
     <string name="script_key_import">Importer une clé</string>
     <string name="script_startup">Fonction de démarrage</string>
+    <string name="script_icon">Icône</string>
+    <string name="script_icon_none">Aucune icône (par défaut)</string>
+    <string name="script_icon_choose">Choisir un fichier...</string>
+    <string name="script_icon_hint">Choisissez une icône proposée ou importez une image PNG/JPG.</string>
+    <string name="script_bg_color">Couleur de fond</string>
+    <string name="script_bg_none">Aucune</string>
     <string name="script_permissions">Permissions</string>
     <string name="script_delete_confirm">Supprimer ce script ?</string>
     <string name="script_delete_message">"%1$s" sera supprimé de la liste. La copie importée dans l\'application pourra être nettoyée.</string>

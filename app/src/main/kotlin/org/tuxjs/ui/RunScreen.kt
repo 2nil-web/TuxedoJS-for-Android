@@ -30,6 +30,7 @@ import android.widget.ImageView
 import org.tuxjs.core.*
 import org.tuxjs.engine.JsEngine
 import org.tuxjs.data.ScriptRecord
+import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -48,6 +49,15 @@ fun RunScreen(
     var loadError by remember { mutableStateOf<String?>(null) }
     var engineEpoch by remember { mutableIntStateOf(0) }
     var engine by remember { mutableStateOf<JsEngine?>(null) }
+    val imageBaseDirs = remember(record.id, store) {
+        val filesDir = store.appContext().filesDir
+        listOfNotNull(
+            File(record.scriptPath).parentFile,
+            File(filesDir, "scripts"),
+            File(filesDir, "icons"),
+            filesDir,
+        ).distinctBy { runCatching { it.canonicalPath }.getOrNull() ?: it.path }
+    }
     val mainHandler = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
     fun postMain(block: () -> Unit) {
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) block() else mainHandler.post(block)
@@ -59,6 +69,8 @@ fun RunScreen(
         ui = uiStore,
         onUiChanged = { postMain { version = uiStore.version } },
         onConsole = { level, msg -> postMain { console.add("[$level] $msg"); if (console.size > 500) console.removeAt(0) } },
+        onClearConsole = { postMain { console.clear() } },
+        onEvalError = { msg -> postMain { loadError = msg } },
         onExited = { postMain { console.add("[info] Script exited") } },
     )
 
@@ -147,7 +159,7 @@ fun RunScreen(
                                 }
                             }
                             itemsIndexed(screen.widgets, key = { i, w -> "${screen.id}-$i-${widgetId(w) ?: w.hashCode()}" }) { _, w ->
-                                RenderWidget(screen, w, uiStore, engine)
+                                RenderWidget(screen, w, uiStore, engine, imageBaseDirs)
                             }
                         }
                         item { Spacer(Modifier.height(24.dp)) }
@@ -172,7 +184,7 @@ fun RunScreen(
 }
 
 @Composable
-private fun RenderWidget(screen: Screen, w: Widget, store: UiStore, engine: JsEngine?) {
+private fun RenderWidget(screen: Screen, w: Widget, store: UiStore, engine: JsEngine?, imageBaseDirs: List<File>) {
     when (w) {
         is TextW -> {
             val style = when (w.style) {
@@ -277,11 +289,11 @@ private fun RenderWidget(screen: Screen, w: Widget, store: UiStore, engine: JsEn
         }
         is ContainerW -> {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                for (child in w.children) RenderWidget(screen, child, store, engine)
+                for (child in w.children) RenderWidget(screen, child, store, engine, imageBaseDirs)
             }
         }
         is ImageW -> {
-            RenderImage(w)
+            RenderImage(w, imageBaseDirs)
         }
         is UnknownW -> {
             Text("[widget non supporté: ${w.type}]", color = MaterialTheme.colorScheme.error)
@@ -325,14 +337,42 @@ private fun resolveInputWidth(spec: String?): Modifier {
 }
 
 
+private fun loadLocalImageIcon(src: String, baseDirs: List<File>): IconRef? {
+    if (src.length > Icons.MAX_CHARS) return null
+    val raw = if (src.startsWith("file://", ignoreCase = true)) {
+        val p = src.substring(7)
+        try { java.net.URLDecoder.decode(p, "UTF-8") } catch (_: Exception) { p }
+    } else src
+    if (raw.isBlank()) return null
+    val direct = File(raw)
+    val candidates = if (direct.isAbsolute) listOf(direct) else baseDirs.map { File(it, raw) }
+    val file = candidates.firstOrNull { it.isFile && it.length() <= 8L * 1024 * 1024 } ?: return null
+    val name = file.name.lowercase()
+    val kind = when {
+        name.endsWith(".svg") -> IconKind.SVG
+        name.endsWith(".png") -> IconKind.PNG
+        name.endsWith(".jpg") || name.endsWith(".jpeg") -> IconKind.JPEG
+        else -> return null
+    }
+    val mime = when (kind) {
+        IconKind.SVG -> "image/svg+xml"
+        IconKind.PNG -> "image/png"
+        IconKind.JPEG -> "image/jpeg"
+        else -> return null
+    }
+    val bytes = try { file.readBytes() } catch (_: Exception) { return null }
+    return IconRef(kind, base64 = true, data = Base64.encodeToString(bytes, Base64.NO_WRAP), mime = mime)
+}
+
 @Composable
-private fun RenderImage(w: ImageW) {
+private fun RenderImage(w: ImageW, imageBaseDirs: List<File>) {
     val src = w.src.trim()
     val alt = w.alt
     val modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp, max = 320.dp)
-    val icon = Icons.parse(src)
+    val icon = remember(src, imageBaseDirs) { Icons.parse(src) ?: loadLocalImageIcon(src, imageBaseDirs) }
     if (icon == null) {
-        Text(alt.ifBlank { "[image]" }, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        val hint = if (src.startsWith("data:") || src.startsWith("<")) "[image non supportée]" else "[fichier image introuvable: $src]"
+        Text(alt.ifBlank { hint }, color = MaterialTheme.colorScheme.onSurfaceVariant)
         return
     }
     when (icon.kind) {
@@ -342,7 +382,7 @@ private fun RenderImage(w: ImageW) {
             if (bmp != null) {
                 Image(bitmap = bmp.asImageBitmap(), contentDescription = alt, modifier = modifier, contentScale = ContentScale.Fit)
             } else {
-                Text(alt.ifBlank { "[image non d?codable]" }, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(alt.ifBlank { "[image non décodable]" }, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         IconKind.SVG -> {

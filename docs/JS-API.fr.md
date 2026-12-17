@@ -106,10 +106,20 @@ doit pas tester le nom de l’OS pour choisir une API : les API sont les mêmes.
 
 ```ts
 tux.log(level: "debug" | "info" | "warn" | "error", message: string): void
+tux.clearLog(): void
+console.log(...args: any[]): void
+console.info(...args: any[]): void
+console.warn(...args: any[]): void
+console.error(...args: any[]): void
+console.debug(...args: any[]): void
+console.clear(): void
 ```
 
-Les messages apparaissent dans le panneau de diagnostics. Les objets ne sont pas
-sérialisés automatiquement : convertissez avec `JSON.stringify`.
+Les messages apparaissent dans le panneau de diagnostics. `console.*` accepte plusieurs
+arguments (séparés par un espace) et utilise le nom de méthode comme niveau. Les objets
+ne sont pas sérialisés automatiquement : convertissez avec `JSON.stringify`.
+`tux.clearLog()` et `console.clear()` vident la console ; `tux.clear()` sans argument
+fait de même, tandis que `tux.clear(screenId)` vide un écran.
 
 ### 2.3 Sortie
 

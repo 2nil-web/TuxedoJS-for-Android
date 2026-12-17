@@ -1,21 +1,31 @@
-package org.tuxjs.ui
+﻿package org.tuxjs.ui
 
+import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -28,6 +38,7 @@ import org.tuxjs.data.*
 @Composable
 fun ScriptsScreen(
     scripts: List<ScriptRecord>,
+    store: ScriptStore,
     onAdd: () -> Unit,
     onRun: (ScriptRecord, Boolean) -> Unit,
     onEdit: (ScriptRecord) -> Unit,
@@ -58,6 +69,7 @@ fun ScriptsScreen(
             LazyColumn(Modifier.padding(pad).fillMaxSize(), contentPadding = PaddingValues(bottom = 88.dp)) {
                 items(scripts, key = { it.id }) { s ->
                     ListItem(
+                        leadingContent = { ScriptIconPreview(iconName = s.icon, iconColor = s.iconColor, store = store, size = 40) },
                         headlineContent = { Text(s.displayName(), fontWeight = FontWeight.SemiBold) },
                         supportingContent = {
                             val sub = listOfNotNull(s.scriptPath.substringAfterLast('/').substringAfterLast('\\').ifBlank { null }, s.startupFunction.ifBlank { null }).joinToString(" ? ")
@@ -137,12 +149,19 @@ fun ScriptEditScreen(
     var keyFile by remember { mutableStateOf(initial?.keyFile) }
     var keyLabel by remember { mutableStateOf(initial?.keyLabel) }
     var perms by remember { mutableStateOf(initial?.permissions?.toSet() ?: emptySet()) }
+    var iconName by remember { mutableStateOf(initial?.icon ?: "") }
+    var iconColor by remember { mutableIntStateOf(initial?.iconColor ?: -1) }
     var err by remember { mutableStateOf<String?>(null) }
     val ctx = LocalContext.current
 
     val pickScript = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
             try { scriptPath = store.importScript(uri) } catch (e: Exception) { err = e.message }
+        }
+    }
+    val pickIcon = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) {
+            try { iconName = store.importIcon(uri) } catch (e: Exception) { err = e.message }
         }
     }
     var pendingKey by remember { mutableStateOf<org.tuxjs.data.ScriptStore.KeyImportCheck?>(null) }
@@ -178,10 +197,10 @@ fun ScriptEditScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (chk.sameContent) {
-                        Text("Une clÃƒÂ© nommÃƒÂ©e \"\" existe dÃƒÂ©jÃƒÂ  dans le keystore avec le mÃƒÂªme contenu.")
-                        Text("RÃƒÂ©utiliser la clÃƒÂ© dÃƒÂ©jÃƒÂ  prÃƒÂ©sente ? (Annuler pour revenir et importer une autre clÃƒÂ©.)")
+                        Text("Une clé nommée \"${chk.baseName}\" existe déjà dans le keystore avec le même contenu.")
+                        Text("Réutiliser la clé déjà présente ? (Annuler pour revenir et importer une autre clé.)")
                     } else {
-                        Text("Une clÃƒÂ© nommÃƒÂ©e \"\" existe dÃƒÂ©jÃƒÂ  dans le keystore mais son contenu est diffÃƒÂ©rent.")
+                        Text("Une clé nommée \"${chk.baseName}\" existe déjà dans le keystore mais son contenu est différent.")
                         Text("Importer sous un nouveau nom :")
                         OutlinedTextField(pendingKeyName, { pendingKeyName = it }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     }
@@ -198,7 +217,7 @@ fun ScriptEditScreen(
                         keyFile = f; keyLabel = label
                         pendingKey = null
                     } catch (e: Exception) { err = e.message; pendingKey = null }
-                }) { Text(if (chk.sameContent) "RÃƒÂ©utiliser" else stringResource(R.string.action_save)) }
+                }) { Text(if (chk.sameContent) "Réutiliser" else stringResource(R.string.action_save)) }
             },
             dismissButton = {
                 TextButton(onClick = { pendingKey = null }) { Text(stringResource(R.string.action_cancel)) }
@@ -215,7 +234,16 @@ fun ScriptEditScreen(
                     val n = name.trim()
                     if (n.isBlank()) { err = ctx.getString(R.string.err_name_required); return@TextButton }
                     if (scriptPath.isBlank()) { err = ctx.getString(R.string.err_path_required); return@TextButton }
-                    onSave((initial ?: ScriptRecord()).copy(name = n, scriptPath = scriptPath, startupFunction = startup.trim(), keyFile = keyFile, keyLabel = keyLabel, permissions = perms.toList().sorted()))
+                    onSave((initial ?: ScriptRecord()).copy(
+                        name = n,
+                        scriptPath = scriptPath,
+                        startupFunction = startup.trim(),
+                        keyFile = keyFile,
+                        keyLabel = keyLabel,
+                        permissions = perms.toList().sorted(),
+                        icon = iconName.trim(),
+                        iconColor = iconColor,
+                    ))
                 }) { Text(stringResource(R.string.action_save)) }
             }
         )
@@ -233,6 +261,61 @@ fun ScriptEditScreen(
                 OutlinedButton(onClick = { pickKey.launch(arrayOf("*/*")) }) { Text(stringResource(R.string.script_key_import)) }
                 if (keyFile != null) OutlinedButton(onClick = { keyFile = null; keyLabel = null }) { Text(stringResource(R.string.action_delete)) }
             }
+            Text(stringResource(R.string.script_icon), style = MaterialTheme.typography.titleSmall)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                ScriptIconPreview(iconName = iconName, iconColor = iconColor, store = store, size = 48)
+                Column(Modifier.weight(1f)) {
+                    val shown = if (iconName.startsWith("emoji:")) iconName.removePrefix("emoji:") else iconName
+                    Text(shown.ifBlank { stringResource(R.string.script_icon_none) }, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(stringResource(R.string.script_icon_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                val presets = listOf("🖥️", "🌐", "🔧", "📁", "🏠", "⚙️", "🚀", "🔒", "📡", "🗄️", "💡", "📊", "🧪", "🎛️", "📜", "🐧")
+                for (p in presets) {
+                    val selected = iconName == "emoji:$p"
+                    Box(
+                        Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant)
+                            .border(1.dp, if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, CircleShape)
+                            .clickable { iconName = "emoji:$p" },
+                        contentAlignment = Alignment.Center
+                    ) { Text(p) }
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { pickIcon.launch(arrayOf("image/png", "image/jpeg", "image/*")) }) { Text(stringResource(R.string.script_icon_choose)) }
+                if (iconName.isNotBlank()) OutlinedButton(onClick = { iconName = "" }) { Text(stringResource(R.string.action_delete)) }
+            }
+            Text(stringResource(R.string.script_bg_color), style = MaterialTheme.typography.titleSmall)
+            val bgColors = listOf(
+                -1 to stringResource(R.string.script_bg_none),
+                android.graphics.Color.parseColor("#E3F2FD") to "Bleu",
+                android.graphics.Color.parseColor("#E8F5E9") to "Vert",
+                android.graphics.Color.parseColor("#FFF8E1") to "Jaune",
+                android.graphics.Color.parseColor("#FBE9E7") to "Saumon",
+                android.graphics.Color.parseColor("#F3E5F5") to "Violet",
+                android.graphics.Color.parseColor("#ECEFF1") to "Gris",
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                for ((color, label) in bgColors) {
+                    val selected = iconColor == color
+                    val boxColor = if (color == -1) MaterialTheme.colorScheme.surface else Color(color)
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.clickable { iconColor = color }) {
+                        Box(
+                            Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(boxColor)
+                                .border(if (selected) 2.dp else 1.dp, if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, CircleShape)
+                        )
+                        Text(label, style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+
             Text(stringResource(R.string.script_permissions), style = MaterialTheme.typography.titleSmall)
             for (p in KnownPermissions.all) {
                 Row(Modifier.fillMaxWidth().clickable { perms = if (p in perms) perms - p else perms + p }, verticalAlignment = Alignment.CenterVertically) {
@@ -241,6 +324,29 @@ fun ScriptEditScreen(
                 }
             }
             err?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        }
+    }
+}
+
+@Composable
+private fun ScriptIconPreview(iconName: String, iconColor: Int, store: ScriptStore, size: Int = 40) {
+    val bg = if (iconColor == -1) MaterialTheme.colorScheme.surfaceVariant else Color(iconColor)
+    val isEmoji = iconName.startsWith("emoji:")
+    val bmp = remember(iconName) {
+        if (isEmoji) null else {
+            val f = store.iconFile(iconName)
+            if (f != null && f.isFile) BitmapFactory.decodeFile(f.absolutePath) else null
+        }
+    }
+    Box(
+        Modifier.size(size.dp).clip(CircleShape).background(bg).border(1.dp, MaterialTheme.colorScheme.outline, CircleShape),
+        contentAlignment = Alignment.Center
+    ) {
+        when {
+            isEmoji -> Text(iconName.removePrefix("emoji:"), style = MaterialTheme.typography.titleMedium)
+            bmp != null -> Image(bitmap = bmp.asImageBitmap(), contentDescription = null, modifier = Modifier.fillMaxSize().padding(6.dp), contentScale = ContentScale.Fit)
+            iconName.isNotBlank() -> Text(iconName.take(1).uppercase(), style = MaterialTheme.typography.titleMedium)
+            else -> Text("\uD83D\uDCDC")
         }
     }
 }
@@ -278,4 +384,5 @@ fun SettingsScreen(
         }
     }
 }
+
 

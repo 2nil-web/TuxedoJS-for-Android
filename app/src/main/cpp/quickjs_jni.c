@@ -32,6 +32,7 @@ typedef struct {
     jmethodID m_onSetWidget;
     jmethodID m_onRenderScreen;
     jmethodID m_onClear;
+    jmethodID m_onClearLog;
     jmethodID m_onScreens;
     jmethodID m_onValues;
     jmethodID m_onEmit;
@@ -91,6 +92,10 @@ static char *from_jstring(JNIEnv *env, jstring s) {
     return out;
 }
 
+static void call_void(Engine *e, jmethodID m) {
+    JNIEnv *env = get_env(e); if (!env) return;
+    (*env)->CallVoidMethod(env, e->engine_obj, m);
+}
 static void call_void_string(Engine *e, jmethodID m, const char *a) {
     JNIEnv *env = get_env(e); if (!env) return;
     jstring ja = jstr(env, a); (*env)->CallVoidMethod(env, e->engine_obj, m, ja); (*env)->DeleteLocalRef(env, ja);
@@ -235,11 +240,64 @@ static void report_js_exception(Engine *e) {
 static JSValue js_log(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val; Engine *e = get_engine(ctx);
     const char *level = argc > 0 ? JS_ToCString(ctx, argv[0]) : NULL;
-    const char *msg = argc > 1 ? JS_ToCString(ctx, argv[1]) : (argc > 0 ? level : "");
-    if (argc <= 1) call_void_2strings(e, e->m_onLog, "info", msg ? msg : "");
-    else call_void_2strings(e, e->m_onLog, level ? level : "info", msg ? msg : "");
+    const char *msg = argc > 1 ? JS_ToCString(ctx, argv[1]) : NULL;
+    call_void_2strings(e, e->m_onLog, (level && *level) ? level : "info", msg ? msg : "");
     if (level) JS_FreeCString(ctx, level);
-    if (msg && argc > 1) JS_FreeCString(ctx, msg);
+    if (msg) JS_FreeCString(ctx, msg);
+    return JS_UNDEFINED;
+}
+
+/* console.log/info/warn/error/debug : concatene tous les arguments comme PC. */
+static char *join_console_args(JSContext *ctx, int argc, JSValueConst *argv) {
+    size_t len = 0, cap = 64;
+    char *out = (char*)malloc(cap);
+    if (!out) return NULL;
+    out[0] = '\0';
+    for (int i = 0; i < argc; i++) {
+        char *s = js_to_cstring(ctx, argv[i]);
+        size_t slen = s ? strlen(s) : 0;
+        size_t need = len + (i ? 1 : 0) + slen + 1;
+        if (need > cap) {
+            while (cap < need) cap *= 2;
+            char *grown = (char*)realloc(out, cap);
+            if (!grown) { free(out); free(s); return NULL; }
+            out = grown;
+        }
+        if (i) out[len++] = ' ';
+        if (slen) memcpy(out + len, s, slen);
+        len += slen;
+        out[len] = '\0';
+        free(s);
+    }
+    return out;
+}
+
+static JSValue js_console_log_impl(JSContext *ctx, int argc, JSValueConst *argv, const char *level) {
+    Engine *e = get_engine(ctx);
+    char *msg = join_console_args(ctx, argc, argv);
+    call_void_2strings(e, e->m_onLog, level ? level : "info", msg ? msg : "");
+    free(msg);
+    return JS_UNDEFINED;
+}
+static JSValue js_console_log(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val; return js_console_log_impl(ctx, argc, argv, "log");
+}
+static JSValue js_console_info(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val; return js_console_log_impl(ctx, argc, argv, "info");
+}
+static JSValue js_console_warn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val; return js_console_log_impl(ctx, argc, argv, "warn");
+}
+static JSValue js_console_error(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val; return js_console_log_impl(ctx, argc, argv, "error");
+}
+static JSValue js_console_debug(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val; return js_console_log_impl(ctx, argc, argv, "debug");
+}
+static JSValue js_clear_log(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    Engine *e = get_engine(ctx);
+    call_void(e, e->m_onClearLog);
     return JS_UNDEFINED;
 }
 static JSValue js_exit(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
@@ -281,8 +339,15 @@ static JSValue js_render_screen(JSContext *ctx, JSValueConst this_val, int argc,
 }
 static JSValue js_clear(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val; Engine *e = get_engine(ctx);
-    const char *id = (argc > 0 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) ? JS_ToCString(ctx, argv[0]) : NULL;
-    call_void_string(e, e->m_onClear, id?id:""); if (id) JS_FreeCString(ctx, id); return JS_UNDEFINED;
+    // Comme sur PC : tux.clear("screenId") vide un ecran, tux.clear() vide la console.
+    if (argc > 0 && JS_IsString(argv[0])) {
+        const char *id = JS_ToCString(ctx, argv[0]);
+        call_void_string(e, e->m_onClear, id ? id : "");
+        if (id) JS_FreeCString(ctx, id);
+    } else {
+        call_void(e, e->m_onClearLog);
+    }
+    return JS_UNDEFINED;
 }
 static JSValue js_screens(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val; (void)argc; (void)argv; Engine *e = get_engine(ctx);
@@ -533,6 +598,7 @@ static void install_api(Engine *e) {
     JSValue net = JS_NewObject(ctx);
 
     JS_SetPropertyStr(ctx, tux, "log", JS_NewCFunction(ctx, js_log, "log", 2));
+    JS_SetPropertyStr(ctx, tux, "clearLog", JS_NewCFunction(ctx, js_clear_log, "clearLog", 0));
     JS_SetPropertyStr(ctx, tux, "exit", JS_NewCFunction(ctx, js_exit, "exit", 1));
     JS_SetPropertyStr(ctx, tux, "render", JS_NewCFunction(ctx, js_render, "render", 2));
     JS_SetPropertyStr(ctx, tux, "update", JS_NewCFunction(ctx, js_update, "update", 2));
@@ -555,6 +621,15 @@ static void install_api(Engine *e) {
     JS_SetPropertyStr(ctx, ui, "screens", JS_NewCFunction(ctx, js_screens, "screens", 0));
     JS_SetPropertyStr(ctx, ui, "values", JS_NewCFunction(ctx, js_values, "values", 1));
     JS_SetPropertyStr(ctx, tux, "ui", ui);
+
+    JSValue console = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, console, "log", JS_NewCFunction(ctx, js_console_log, "log", 1));
+    JS_SetPropertyStr(ctx, console, "info", JS_NewCFunction(ctx, js_console_info, "info", 1));
+    JS_SetPropertyStr(ctx, console, "warn", JS_NewCFunction(ctx, js_console_warn, "warn", 1));
+    JS_SetPropertyStr(ctx, console, "error", JS_NewCFunction(ctx, js_console_error, "error", 1));
+    JS_SetPropertyStr(ctx, console, "debug", JS_NewCFunction(ctx, js_console_debug, "debug", 1));
+    JS_SetPropertyStr(ctx, console, "clear", JS_NewCFunction(ctx, js_clear_log, "clear", 0));
+    JS_SetPropertyStr(ctx, global, "console", console);
 
     JS_SetPropertyStr(ctx, ssh, "keys", JS_NewCFunction(ctx, js_ssh_keys, "keys", 0));
     JS_SetPropertyStr(ctx, ssh, "connect", JS_NewCFunction(ctx, js_ssh_connect, "connect", 2));
@@ -612,6 +687,7 @@ JNIEXPORT jlong JNICALL Java_org_tuxjs_engine_JsEngine_nativeCreate(JNIEnv *env,
     e->m_onSetWidget = must_method(env, cls, "onSetWidget", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
     e->m_onRenderScreen = must_method(env, cls, "onRenderScreen", "(Ljava/lang/String;)V");
     e->m_onClear = must_method(env, cls, "onClear", "(Ljava/lang/String;)V");
+    e->m_onClearLog = must_method(env, cls, "onClearLog", "()V");
     e->m_onScreens = must_method(env, cls, "onScreens", "()Ljava/lang/String;");
     e->m_onValues = must_method(env, cls, "onValues", "(Ljava/lang/String;)Ljava/lang/String;");
     e->m_onEmit = must_method(env, cls, "onEmit", "(Ljava/lang/String;Ljava/lang/String;)V");

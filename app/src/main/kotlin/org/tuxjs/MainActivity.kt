@@ -1,4 +1,4 @@
-package org.tuxjs
+﻿package org.tuxjs
 
 import android.content.Intent
 import android.os.Bundle
@@ -78,13 +78,14 @@ private fun Root(startScriptId: String? = null) {
     when (val r = route) {
         is Route.List -> ScriptsScreen(
             scripts = scripts,
+            store = store,
             onAdd = { route = Route.Edit(null) },
             onRun = { rec, debug -> route = Route.Run(rec.id, debug) },
             onEdit = { rec -> route = Route.Edit(rec.id) },
             onDuplicate = { rec -> persistScripts(scripts + store.duplicateScript(rec)) },
             onDelete = { rec -> persistScripts(scripts.filterNot { it.id == rec.id }) },
             onShortcut = { rec ->
-                val ok = Shortcuts.pin(context, rec)
+                val ok = Shortcuts.pin(context, store, rec)
                 Toast.makeText(
                     context,
                     context.getString(if (ok) R.string.shortcut_requested else R.string.shortcut_failed),
@@ -126,3 +127,4 @@ private fun Root(startScriptId: String? = null) {
         }
     }
 }
+
